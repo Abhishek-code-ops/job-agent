@@ -1,5 +1,18 @@
 # Test status
 
+## Source adapter verification (2026-12-02)
+
+| Check | Result |
+|---|---|
+| Full suite after source adapters | **118 passed, 1 skipped in 9.63s** |
+| Adapter plus existing source tests | **25 passed in 0.44s** |
+| Live Remote OK / We Work Remotely / Remotive / Himalayas | 100 / 100 / 16 / 20 jobs from official endpoints |
+| Himalayas India/software search | 20 jobs |
+| The Muse | HTTP 404; public jobs API closed November 2026; disabled |
+| Adzuna / Jooble | Existing API code; free key absent; not live-tested |
+
+The 1 skip is the existing private-resume fixture. Source fixtures are real public responses reduced to two records; tests replace the HTTP layer and make no network calls. No database, inbox, OAuth token or personal data was touched.
+
 ## Current verification (2026-12-01)
 
 | Check | Result |

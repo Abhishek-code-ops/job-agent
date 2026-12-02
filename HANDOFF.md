@@ -549,3 +549,42 @@ Phases 1–6 are complete per the user's current project status. Codex owns the 
 | Assisted Fill (Dedicated Chrome CDP `127.0.0.1:9333`) | Yes (live `chrome.exe` + `ChromeProfileTest`) | Passed | `data/screenshots/assisted_company_20261202T073437Z.png` | Filled `full_name`, `email`, `phone`, `linkedin_url`, `github_url`, `resume`; highlighted 9 empty fields; stopped before Submit; 0 cookies/tokens read or stored |
 | Full Dashboard Live Audit (all 19 routes + tabs + forms) | Yes (live Chromium + `uvicorn` `127.0.0.1:8766`) | Passed | `scripts/live_audit_all_pages.py` | All 19 routes HTTP 200, all tabs active, `/jobs` filter + `/settings` cost compare + `/career` error state verified, 0 console/JS errors |
 | Unit Tests (ATS + Assisted + Tier 1–6 Dashboard) | Yes (`pytest`) | Passed | `14 passed in 1.93s` | `test_phase5_ats.py`, `test_phase5b_assisted.py`, `test_tier1_dashboard.py`..`test_tier6_dashboard.py` |
+
+## Job-source adapters (DeepSeek, 2026-12-02)
+
+### Claimed task and branch
+- Claimed the new job-source adapter task in `TASKS.md`.
+- Branch: `agent/deepseek/source-adapters`, created from `main` (`65afa09`). No commit to `main`.
+
+### Implemented
+- `src/job_agent/source_adapters/base.py`: shared 15 s timeout, bounded retries (3) with exponential backoff for 429/5xx/network errors, `Retry-After` support, per-host 1 req/s throttle, JSON/XML parsing errors as `SourceError`, and `job_record` normalization (title + URL required; missing fields stay `None`).
+- `remoteok.py`: official `https://remoteok.com/api` JSON feed; skips the legal-notice element; preserves `date` and the Remote OK job URL; 0 salary means unknown.
+- `weworkremotely.py`: official `https://weworkremotely.com/remote-jobs.rss`; parses RSS, splits the feed's `Company: Role` title, preserves `pubDate`, region, type and link.
+- `remotive.py`: official `https://remotive.com/api/remote-jobs`; preserves `publication_date`, candidate location, job type and Remotive URL; keeps salary text without inventing numeric salary.
+- `himalayas.py`: official `https://himalayas.app/jobs/api` (browse) and `/jobs/api/search` (country/category); optional free key via `Authorization: Bearer`; preserves `guid` as source URL, `applicationLink` as apply URL, raw epoch plus ISO post date.
+- `sources.fetch_aggregator` signature is unchanged; it delegates to the new files. CLI `fetch-source` now accepts `RemoteOK`, `WeWorkRemotely`, `Remotive`, `Himalayas`; `HIMALAYAS_API_KEY=` placeholder added to `.env.example`.
+- `SOURCE_REGISTRY.md` and `KNOWN_PUBLIC_SOURCES` updated. The Muse is marked unsupported because its public jobs API returns HTTP 404 and closed in November 2026.
+
+### Live results (2026-12-02, official endpoints only)
+| Source | Method | Jobs returned | Sample | Limits / terms found |
+|---|---:|---:|---|---|
+| Remote OK | JSON API | 100 | Staff Data Scientist, HighLevel | No key; legal notice requires a follow link back to the Remote OK URL and mentioning Remote OK as the source; 1 req/s throttle |
+| We Work Remotely | RSS | 100 | Process Trainer, Anovia (Asia Only) | No key; public feed asks for link attribution; feed TTL 60 s |
+| Remotive | JSON API | 16 | Full-Stack Developer, Fluence International | No key; legal notice requires a link back/mention, jobs delayed 24 h, no republishing to third-party boards |
+| Himalayas | JSON API | 20 browse; 20 India/software search | Junior Ubuntu Software Engineer, Canonical | No key with lower limits; free key 60 req/min and 10,000/day; use `applicationLink` and credit Himalayas |
+| The Muse | — | 0 | — | Public jobs API returns HTTP 404; closed November 2026; not scraped |
+| Adzuna / Jooble | existing API code | not run | — | Free key required; no key present in this checkout |
+
+### Verification (run just now)
+- `pytest tests/test_source_adapters.py tests/test_sources.py -q --timeout=60`: **25 passed in 0.44s** (exit 0).
+- Full suite `pytest -q --timeout=60`: **118 passed, 1 skipped in 9.63s** (exit 0). The skip is the existing private-resume-fixture test.
+- `python -m compileall -q run.py src tests`: exit 0.
+- `python run.py --help` and `python run.py fetch-source --help`: exit 0; new choices listed.
+- `git diff --check`: exit 0 (LF→CRLF warnings only).
+- Live adapter run printed the counts and samples in the table above; no database write, login, application, email or personal data access.
+
+### Remaining
+- Run `python run.py fetch-source <name>` to persist the live counts in the local database; `SOURCE_REGISTRY.md` is a snapshot because this branch did not touch `data/`.
+- Country filters are conservative: unknown locations and worldwide/remote wording are kept, and two-letter codes are expanded (for example `in` → India). Category filters match the source's own title/tags/category fields.
+- The Muse remains disabled until an official feed returns. Adzuna and Jooble remain untested until free keys are supplied.
+- No adapter logs in, submits an application, or bypasses a CAPTCHA/rate limit.
