@@ -18,7 +18,13 @@ from job_agent.ats import (
     get_filler,
     load_verified_profile,
 )
-from job_agent.ats.base import detect_blocker, detect_confirmation, is_sensitive_question
+from job_agent.ats.base import (
+    FillResult,
+    apply_post_submit_outcome,
+    detect_blocker,
+    detect_confirmation,
+    is_sensitive_question,
+)
 from job_agent.ats.base import PlatformFiller
 from job_agent.ats.profile import VerifiedProfile
 from job_agent.db import metadata
@@ -161,3 +167,21 @@ def test_form_fill_and_explicit_submission_paths_are_audited(tmp_path, monkeypat
     with engine.connect() as conn:
         actions = set(conn.execute(select(metadata.tables["audit_log"].c.action)).scalars())
     assert {"form_fill_started", "form_filled", "application_submission_started", "application_submitted"} <= actions
+
+
+
+def test_post_submit_challenge_or_error_marks_manual_action_required():
+    challenge_page = _FakePage("<div class='g-recaptcha'></div>", "Please verify you are human")
+    res1 = apply_post_submit_outcome(challenge_page, FillResult(platform="greenhouse", url="https://example.com", status="error"))
+    assert res1.status == "manual action required"
+    assert res1.blocker_reason is not None
+
+    error_page = _FakePage("<form></form>", "Error: CAPTCHA verification failed. Please try again.")
+    res2 = apply_post_submit_outcome(error_page, FillResult(platform="lever", url="https://example.com", status="error"))
+    assert res2.status == "manual action required"
+    assert "captcha" in (res2.blocker_reason or "").lower()
+
+    ok_page = _FakePage("<form></form>", "Thank you for applying! Confirmation ID: APP-12345")
+    res3 = apply_post_submit_outcome(ok_page, FillResult(platform="lever", url="https://example.com", status="error"))
+    assert res3.status == "applied"
+    assert res3.confirmation_id == "APP-12345"

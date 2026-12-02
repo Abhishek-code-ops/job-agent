@@ -134,6 +134,51 @@ def detect_blocker(page: Any) -> str | None:
     return None
 
 
+POST_SUBMIT_ERROR_PATTERNS = (
+    r"captcha(?: verification)? failed",
+    r"please complete the captcha",
+    r"security check failed",
+    r"unable to submit",
+    r"submission failed",
+    r"error submitting",
+    r"something went wrong",
+    r"please try again",
+)
+
+
+def detect_post_submit_error(page: Any) -> str | None:
+    """Detect post-submit challenge or validation/submission error text on the page."""
+    blocker = detect_blocker(page)
+    if blocker:
+        return blocker
+    try:
+        body_text = page.inner_text("body").lower()
+    except Exception:
+        return None
+    for pattern in POST_SUBMIT_ERROR_PATTERNS:
+        if re.search(pattern, body_text):
+            return f"Post-submit error or challenge matching '{pattern}'"
+    return None
+
+
+def apply_post_submit_outcome(page: Any, result: FillResult) -> FillResult:
+    """Evaluate the page once after an approved submit click; never retries automatically."""
+    challenge_or_err = detect_post_submit_error(page)
+    if challenge_or_err:
+        result.status = "manual action required"
+        result.blocker_reason = challenge_or_err
+        return result
+
+    confirmed, conf_text, conf_id = detect_confirmation(page)
+    if confirmed:
+        result.status = "applied"
+        result.confirmation_text = conf_text
+        result.confirmation_id = conf_id
+    else:
+        result.status = "unconfirmed"
+    return result
+
+
 def detect_confirmation(page: Any) -> tuple[bool, str | None, str | None]:
     """Check if the page shows a real application confirmation. Returns (confirmed, text, id)."""
     try:
@@ -218,20 +263,8 @@ class PlatformFiller:
                 self.submit_form(page)
                 page.wait_for_timeout(2000)
 
-                blocker_after = detect_blocker(page)
-                if blocker_after:
-                    result.status = "manual action required"
-                    result.blocker_reason = blocker_after
-                    return result
-
-                confirmed, conf_text, conf_id = detect_confirmation(page)
-                if confirmed:
-                    result.status = "applied"
-                    result.confirmation_text = conf_text
-                    result.confirmation_id = conf_id
-                else:
-                    result.status = "unconfirmed"
-                _audit(audit_engine, "application_submitted", "ats_application", None, outcome=result.status, details={"platform": self.platform_name, "confirmation_detected": confirmed})
+                apply_post_submit_outcome(page, result)
+                _audit(audit_engine, "application_submitted", "ats_application", None, outcome=result.status, details={"platform": self.platform_name, "confirmation_detected": result.status == "applied"})
                 return result
             except Exception as exc:
                 result.status = "error"
