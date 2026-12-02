@@ -8,14 +8,16 @@
 - Added per-item pause checks and database audit entries for daily stages, job scoring/CV/application preparation, LinkedIn drafts, email drafts/sends/bounces/replies, ATS form fills/submission events, and pause/stop controls. Outbound HTTP/navigation calls have finite timeouts.
 - No schema change or migration was made.
 
-### Current verification
+### Verification from the user's Windows run and follow-up repair
 
-- `python -m compileall -q run.py src tests`: passed (exit 0).
-- `python run.py --help`: passed (exit 0).
-- Pipeline-focused tests: **42 passed, 3 deselected in 4.62s**. Deselected tests: dashboard list/fact-bank test (requires the missing `httpx2` package); calendar timezone conflict and quiet-hours tests (require the missing `tzdata` package). The packages are now declared, but could not be installed in this restricted environment.
-- Full `python -m pytest -q --timeout=60`: **collection error, 0 tests executed**. `tests/test_phase6_dashboard.py` raises `RuntimeError: The starlette.testclient module requires the httpx2 package to be installed.` This is not a passing full suite.
-- A real public-job dry run was **not run**: outbound DNS/network access to the public source host failed in this environment, and Ollama at `127.0.0.1:11434` was unavailable. Do not infer end-to-end behavior from unit tests. The local DB currently contains 1 enabled source, 0 open jobs, 0 confirmed CV facts, 0 approved base CVs, and 0 application drafts; a fact-grounded application queue requires confirmed facts and an approved base CV.
-- Source retrieval, Ollama workflows, dashboard startup, and Windows Task Scheduler execution remain unverified here. No email was sent and no application was submitted.
+- `pip install -r requirements.txt` succeeded on the user's Windows environment. `httpx2 2.17.0`, `tzdata 2026.6`, and `pytest-timeout 2.4.0` were installed.
+- Root cause of the one test failure in the user's first full run: `tests/test_phase6_dashboard.py` hand-created an outdated `sources` table without `method`; the current `/sources/add` route correctly inserts `method`. Updated that test fixture to match the registry columns. No production schema or route change was needed.
+- Latest full suite after the fixture and fetch-reporting fixes: **89 passed, 1 skipped, 0 failed in 11.03s** (`pytest -q -rs --timeout=60`). Skip: `tests/test_phase1.py:34`, because the private resume fixture is not included in a clean clone. The full run used a fresh `--basetemp` directory because the shared Windows pytest temp cleanup path raised `PermissionError` in an earlier isolated attempt.
+- The user's first full run before those fixes reported **87 passed, 1 failed, 1 skipped in 11.43s**. The single failure was the stale test fixture described above.
+- The user's Ollama service responded at `127.0.0.1:11434`; `ollama list` showed `qwen3:4b`, `qwen3:8b-q4_K_M`, and `nemotron-3.5-lightning:latest`. This proves service/model availability only; the dry run had no job to process, so an actual local CV generation call remains unverified.
+- The user's `run.py sources` and `run.py daily --dry-run` output showed DNS resolution for `boards.greenhouse.io` failed (`getaddrinfo failed`). The Greenhouse source remained inactive/discovery-only and produced zero jobs. Scoring, CV tailoring, application preparation, and LinkedIn drafting each processed zero jobs; no application was queued. Gmail stages were suppressed in dry-run; no email or application was sent/submitted. The captured transcript did not include `$LASTEXITCODE`.
+- The pasted dry-run summary showed `sources_failed: 0` even though the inspection stored a page-fetch DNS error. The daily runner now surfaces inspection errors and classifies a page transport error as a failed source; a regression test covers this mapping. A live rerun after this reporting correction is not verified because the source remains inactive and network resolution failed.
+- No schema change or migration was made. `FEATURES.md` keeps scoring and daily automation partial until actual jobs flow through a live fetch and local CV/application-draft workflow.
 
 ### User-side verification commands
 
@@ -32,7 +34,7 @@ Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/tags" -TimeoutSec 5 | Convert
 .\.venv\Scripts\python.exe run.py daily --dry-run
 ```
 
-If `pip install` or the live dry-run fails, paste the complete command output before treating the suite or real-data pipeline as verified.
+If public DNS is restored, rerun `run.py add-website <public-careers-URL>` to test a real source, then `run.py daily --dry-run`; paste the complete output. Do not treat the zero-job run above as proof of fetch-to-approval-queue behavior.
 
 ## Repository Privacy Baseline (2026-12-02)
 
