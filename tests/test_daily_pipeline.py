@@ -76,6 +76,30 @@ def test_daily_fetch_reports_and_audits_inspection_transport_error(tmp_path, mon
             handler.close()
 
 
+def test_daily_fetch_uses_public_adapter_for_domain_named_source(tmp_path, monkeypatch):
+    engine = _engine()
+    sources = metadata.tables["sources"]
+    with engine.begin() as conn:
+        conn.execute(insert(sources).values(name="remoteok.com", base_url="https://remoteok.com/api", method="API", enabled=True))
+    monkeypatch.setattr(daily, "ROOT", tmp_path)
+    monkeypatch.setattr(daily, "initialize", lambda: engine)
+    monkeypatch.setattr(daily, "fetch_aggregator", lambda name, **_kwargs: [
+        {"title": "Junior ML Engineer", "url": "https://remoteok.com/remote-jobs/123"}
+    ] if name == "RemoteOK" else [])
+    run = daily.DailyRun(dry_run=True)
+    try:
+        result = run.fetch()
+        with engine.connect() as conn:
+            count = conn.execute(select(metadata.tables["jobs"].c.id)).all().__len__()
+        assert result["sources_ok"] == 1
+        assert result["jobs_found"] == 1
+        assert result["sources"][0]["source"] == "Remote OK"
+        assert count == 1
+    finally:
+        for handler in run.logger.handlers:
+            handler.close()
+
+
 def test_scoring_checks_pause_between_each_job(tmp_path, monkeypatch):
     engine = _engine()
     _job(engine, "Python FastAPI Developer")

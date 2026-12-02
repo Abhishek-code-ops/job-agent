@@ -122,6 +122,40 @@ def record_assisted_fill_event(
         conn.close()
 
 
+def ensure_assisted_chrome(cdp_url: str = "http://127.0.0.1:9333") -> bool:
+    """Return True if Chrome CDP is reachable, launching scripts/launch_assisted_chrome.bat if needed."""
+    import subprocess
+    import time
+    import urllib.request
+
+    version_url = f"{cdp_url.rstrip('/')}/json/version"
+    try:
+        with urllib.request.urlopen(version_url, timeout=1.5) as resp:
+            if resp.status == 200:
+                return True
+    except Exception:
+        pass
+
+    bat_path = Path(__file__).resolve().parents[3] / "scripts" / "launch_assisted_chrome.bat"
+    if not bat_path.exists():
+        return False
+    subprocess.Popen(
+        ["cmd", "/c", str(bat_path)],
+        creationflags=getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    for _ in range(16):
+        time.sleep(0.5)
+        try:
+            with urllib.request.urlopen(version_url, timeout=1.5) as resp:
+                if resp.status == 200:
+                    return True
+        except Exception:
+            continue
+    return False
+
+
 class AssistedFiller:
     """Attach to user's already-open Chrome via CDP (127.0.0.1:9222), fill verified fields, highlight unknowns, and STOP."""
 
@@ -197,6 +231,38 @@ class AssistedFiller:
             # NEVER click Submit, Apply, Send, or final Next.
             result.status = "ready_for_review"
             return result
+
+    def open_and_fill_url(
+        self,
+        url: str,
+        profile: VerifiedProfile,
+        *,
+        tailored_resume_path: Path | None = None,
+        database_url: str | None = None,
+        screenshot_dir: Path | None = None,
+    ) -> FillResult:
+        """Ensure Assisted Chrome is running, open url in a new tab, and fill verified fields."""
+        from playwright.sync_api import sync_playwright
+
+        if not ensure_assisted_chrome(self.settings.cdp_url):
+            return FillResult(
+                platform="assisted",
+                url=url,
+                status="error",
+                error=f"Assisted Chrome CDP is not reachable at {self.settings.cdp_url}. Run scripts/launch_assisted_chrome.bat.",
+            )
+        with sync_playwright() as p:
+            browser = p.chromium.connect_over_cdp(self.settings.cdp_url, timeout=10_000)
+            ctx = browser.contexts[0] if browser.contexts else browser.new_context()
+            page = ctx.new_page()
+            page.set_default_timeout(15_000)
+            page.goto(url, wait_until="domcontentloaded")
+        return self.fill_current_page(
+            profile,
+            tailored_resume_path=tailored_resume_path,
+            database_url=database_url,
+            screenshot_dir=screenshot_dir,
+        )
 
     def read_confirmation_only(self) -> tuple[bool, str | None, str | None]:
         """Read-only check of confirmation text on the currently open Chrome tab after user submits."""

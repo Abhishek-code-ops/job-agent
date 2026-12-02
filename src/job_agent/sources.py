@@ -17,7 +17,7 @@ from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from pathlib import Path
 
-from sqlalchemy import insert, select, update
+from sqlalchemy import insert, or_, select, update
 
 from .db import metadata
 
@@ -209,13 +209,17 @@ def _jobs_from_api(ats, slug):
         results = []
         for item in entries:
             if ats == "Greenhouse":
-                results.append({"title": item.get("title"), "company": slug, "url": item.get("absolute_url"), "description": item.get("content"), "source": endpoint})
+                loc = (item.get("location") or {}).get("name") if isinstance(item.get("location"), dict) else item.get("location")
+                results.append({"title": item.get("title"), "company": slug, "url": item.get("absolute_url"), "location": loc, "description": item.get("content"), "source": endpoint})
             elif ats == "Lever":
-                results.append({"title": item.get("text"), "company": slug, "url": item.get("hostedUrl"), "description": item.get("descriptionPlain"), "source": endpoint})
+                loc = (item.get("categories") or {}).get("location") if isinstance(item.get("categories"), dict) else item.get("location")
+                results.append({"title": item.get("text"), "company": slug, "url": item.get("hostedUrl"), "location": loc, "description": item.get("descriptionPlain"), "source": endpoint})
             elif ats == "Ashby":
-                results.append({"title": item.get("title"), "company": item.get("team"), "url": item.get("jobUrl"), "description": item.get("descriptionHtml"), "source": endpoint})
+                loc = item.get("location") or item.get("locationName")
+                results.append({"title": item.get("title"), "company": item.get("team") or slug, "url": item.get("jobUrl"), "location": loc, "description": item.get("descriptionHtml"), "source": endpoint})
             else:
-                results.append({"title": item.get("name"), "company": slug, "url": item.get("ref"), "description": item.get("jobAd", {}).get("sections", {}).get("jobDescription", {}).get("text"), "source": endpoint})
+                loc = (item.get("location") or {}).get("city") if isinstance(item.get("location"), dict) else item.get("location")
+                results.append({"title": item.get("name"), "company": slug, "url": item.get("ref"), "location": loc, "description": item.get("jobAd", {}).get("sections", {}).get("jobDescription", {}).get("text"), "source": endpoint})
         return endpoint, results
     except Exception:
         return endpoint, None
@@ -249,8 +253,25 @@ def _feed_jobs(feed_url: str) -> list[dict]:
             if link_node is None:
                 link_node = entry.find("{*}link")
             link = (link_node.text if link_node is not None and link_node.text else (link_node.get("href") if link_node is not None else ""))
+            raw_desc = (
+                entry.findtext("description")
+                or entry.findtext("{*}content")
+                or entry.findtext("{*}summary")
+                or ""
+            )
+            desc = re.sub(r"<[^>]+>", " ", raw_desc)
+            desc = re.sub(r"\s+", " ", desc).strip()
+            loc = entry.findtext("location") or entry.findtext("{*}location")
+            pub_date = entry.findtext("pubDate") or entry.findtext("{*}published") or entry.findtext("{*}updated")
             if title and link:
-                jobs.append({"title": title.strip(), "url": urllib.parse.urljoin(final, link.strip()), "source": final})
+                jobs.append({
+                    "title": title.strip(),
+                    "url": urllib.parse.urljoin(final, link.strip()),
+                    "description": desc,
+                    "location": loc.strip() if loc else None,
+                    "date_posted": pub_date.strip() if pub_date else None,
+                    "source": final,
+                })
         return jobs
     except Exception:
         return []
@@ -343,6 +364,8 @@ def inspect_website(url: str, *, activate: bool = False, engine=None) -> dict:
 
 
 def save_inspection(engine, result):
+    from . import domain_filter
+
     t = metadata.tables["sources"]
     now = datetime.now(timezone.utc)
     auto_ats = {"Greenhouse", "Lever", "Ashby", "Workable"}
@@ -354,6 +377,8 @@ def save_inspection(engine, result):
               "jobs_found": result["job_count"] if successful_http else None, "last_successful_search": now if successful_http else None,
               "last_error": "; ".join(result["errors"]) or None, "evidence_json": result["evidence"], "adapter_key": result["ats"]}
     with engine.begin() as conn:
+        domain_profile = domain_filter.load_domain_profile(conn)
+        enforce_domain = bool(domain_profile.location and domain_profile.enabled_role_families and domain_profile.verified_skills)
         existing = conn.execute(select(t.c.id).where(t.c.base_url == result["url"])).first()
         if existing:
             source_id = existing[0]
@@ -362,16 +387,28 @@ def save_inspection(engine, result):
             source_id = conn.execute(insert(t).values(**values)).inserted_primary_key[0]
         job_table = metadata.tables["jobs"]
         duplicates = 0
+        relevant = 0
         for job in result.get("jobs", []):
             if not job.get("title") or not job.get("url"):
                 continue
+            if enforce_domain:
+                assessment = domain_filter.assess_job_domain(
+                    title=job["title"],
+                    description=job.get("description") or "",
+                    location=job.get("location"),
+                    company=job.get("company") or "",
+                    domain_profile=domain_profile,
+                )
+                if not assessment.in_domain:
+                    continue
+            relevant += 1
             external_id = hashlib.sha256(job["url"].encode("utf-8")).hexdigest()[:40]
             exists = conn.execute(select(job_table.c.id).where(job_table.c.source_id == source_id, job_table.c.external_id == external_id)).first()
             if exists:
                 duplicates += 1
                 continue
-            conn.execute(insert(job_table).values(source_id=source_id, external_id=external_id, title=job["title"], canonical_url=job["url"], description=job.get("description"), status="open", content_hash=hashlib.sha256((job.get("description") or "").encode("utf-8")).hexdigest()))
-        conn.execute(update(t).where(t.c.id == source_id).values(duplicates=duplicates if successful_http else None, jobs_found=len(result.get("jobs", [])) if successful_http else None, relevant_jobs=None, last_checked_at=now))
+            conn.execute(insert(job_table).values(source_id=source_id, external_id=external_id, title=job["title"], canonical_url=job["url"], description=job.get("description"), location_json=_location_json(job.get("location")), status="open", content_hash=hashlib.sha256((job.get("description") or "").encode("utf-8")).hexdigest()))
+        conn.execute(update(t).where(t.c.id == source_id).values(duplicates=duplicates if successful_http else None, jobs_found=len(result.get("jobs", [])) if successful_http else None, relevant_jobs=relevant if successful_http else None, last_checked_at=now))
 
 
 def record_job_discoveries(engine, job_id: int | None, job_url: str, company_url: str | None = None):
@@ -566,24 +603,90 @@ def fetch_aggregator(name: str, *, country: str = "", category: str = "", app_id
         return weworkremotely.fetch(country=country, category=category, app_id=app_id, api_key=api_key)
     if key == "remotive":
         from .source_adapters import remotive
-        return remotive.fetch(country=country, category=category, app_id=app_id, api_key=api_key)
+        if country or category:
+            return remotive.fetch(country=country, category=category, app_id=app_id, api_key=api_key)
+        jobs = remotive.fetch(country="", category="", app_id=app_id, api_key=api_key)
+        for q_url in (
+            "https://remotive.com/api/remote-jobs?category=data&limit=100",
+            "https://remotive.com/api/remote-jobs?search=machine+learning&limit=100",
+        ):
+            try:
+                _, _, raw, final = _fetch(q_url)
+                for item in json.loads(raw).get("jobs") or []:
+                    if isinstance(item, dict) and item.get("title") and item.get("url"):
+                        jobs.append({
+                            "title": item.get("title"),
+                            "company": item.get("company_name"),
+                            "url": item.get("url"),
+                            "location": item.get("candidate_required_location"),
+                            "description": item.get("description"),
+                            "date_posted": item.get("publication_date"),
+                            "employment_type": item.get("job_type"),
+                            "source": final,
+                        })
+            except Exception:
+                pass
+        seen: set[str] = set()
+        return [j for j in jobs if j.get("url") and not (j["url"] in seen or seen.add(j["url"]))]
     if key == "himalayas":
         from .source_adapters import himalayas
-        return himalayas.fetch(country=country, category=category, app_id=app_id, api_key=api_key)
+        if country or category:
+            return himalayas.fetch(country=country, category=category, app_id=app_id, api_key=api_key)
+        combined: list[dict] = []
+        for c_code, q in (
+            ("IN", ""),
+            ("IN", "ai"),
+            ("IN", "machine learning"),
+            ("IN", "python"),
+            ("", "machine learning"),
+            ("", "ai engineer"),
+            ("", "llm"),
+            ("", "data scientist"),
+            ("", "nlp"),
+        ):
+            try:
+                combined.extend(himalayas.fetch(country=c_code, category=q, app_id=app_id, api_key=api_key))
+            except Exception:
+                pass
+        seen_h: set[str] = set()
+        return [j for j in combined if j.get("url") and not (j["url"] in seen_h or seen_h.add(j["url"]))]
+    if key in {"working nomads", "workingnomads"}:
+        _, _, raw, final = _fetch("https://www.workingnomads.com/api/exposed_jobs/")
+        payload = json.loads(raw)
+        return [
+            {
+                "title": j.get("title"),
+                "company": j.get("company_name"),
+                "url": j.get("url"),
+                "location": j.get("location"),
+                "description": j.get("description"),
+                "date_posted": j.get("pub_date"),
+                "source": final,
+            }
+            for j in (payload if isinstance(payload, list) else [])
+            if isinstance(j, dict) and j.get("title") and j.get("url")
+        ]
     if key == "jobicy":
         params = {"count": "50"}
-        if country:
+        if country and country.lower() != "in":
             params["geo"] = country
-        if category:
-            params["industry"] = category
-        _, _, raw, final = _fetch("https://jobicy.com/api/jobs?" + urllib.parse.urlencode(params))
+        elif country.lower() == "in":
+            params["geo"] = "india"
+        try:
+            _, _, raw, final = _fetch("https://jobicy.com/api/jobs?" + urllib.parse.urlencode(params))
+        except urllib.error.HTTPError:
+            _, _, raw, final = _fetch("https://jobicy.com/api/jobs?count=50")
         payload = json.loads(raw)
         return [{"title": j.get("jobTitle"), "company": j.get("companyName"), "url": j.get("url"), "location": j.get("jobGeo"), "description": j.get("jobDescription"), "source": final} for j in payload.get("jobs", []) if j.get("jobTitle") and j.get("url")]
     if key == "arbeitnow":
         _, _, raw, final = _fetch("https://www.arbeitnow.com/api/job-board-api")
         payload = json.loads(raw)
         return [{"title": j.get("title"), "company": j.get("company_name"), "url": j.get("url"), "location": j.get("location"), "description": j.get("description"), "source": final} for j in payload.get("data", []) if j.get("title") and j.get("url")]
-    if key == "hackernews":
+    if key in {"python.org", "python.org jobs", "pythonorg"}:
+        return _feed_jobs("https://www.python.org/jobs/feed/rss/")
+    if key in {"hasjob", "hasjob.co"}:
+        return _feed_jobs("https://hasjob.co/feed")
+    if key in {"hackernews", "hacker news who is hiring"}:
         q = urllib.parse.urlencode({"query": '"Who is hiring"', "tags": "story,author_whoishiring", "hitsPerPage": "5"})
         _, _, raw, _ = _fetch("https://hn.algolia.com/api/v1/search_by_date?" + q)
         hits = json.loads(raw).get("hits", [])
@@ -668,22 +771,42 @@ def _int_salary(value):
 
 
 def save_aggregator_run(engine, name: str, jobs: list[dict]):
+    from . import domain_filter
+
     source = next((x for x in KNOWN_PUBLIC_SOURCES if _source_name_key(x["name"]) == _source_name_key(name)), None)
     if not source:
         raise ValueError("Unknown aggregator")
     now = datetime.now(timezone.utc)
     table, job_table = metadata.tables["sources"], metadata.tables["jobs"]
     with engine.begin() as conn:
-        row = conn.execute(select(table.c.id).where(table.c.name == source["name"])).first()
+        domain_profile = domain_filter.load_domain_profile(conn)
+        enforce_domain = bool(domain_profile.location and domain_profile.enabled_role_families and domain_profile.verified_skills)
+        row = conn.execute(select(table.c.id).where(table.c.base_url == source["base_url"])).first()
+        if not row:
+            row = conn.execute(select(table.c.id).where(table.c.name == source["name"])).first()
         source_id = row[0] if row else conn.execute(insert(table).values(**{**source, "enabled": False})).inserted_primary_key[0]
         existing = conn.execute(select(job_table.c.external_id).where(job_table.c.source_id == source_id)).scalars().all()
         seen = set(existing)
         dupes = 0
+        relevant = 0
+        filtered_out = 0
         for job in jobs:
             url = job.get("url")
             title = job.get("title")
             if not url or not title:
                 continue
+            if enforce_domain:
+                assessment = domain_filter.assess_job_domain(
+                    title=title,
+                    description=job.get("description") or "",
+                    location=job.get("location"),
+                    company=job.get("company") or "",
+                    domain_profile=domain_profile,
+                )
+                if not assessment.in_domain:
+                    filtered_out += 1
+                    continue
+            relevant += 1
             external_id = hashlib.sha256(url.encode()).hexdigest()[:40]
             if external_id in seen:
                 dupes += 1
@@ -705,9 +828,19 @@ def save_aggregator_run(engine, name: str, jobs: list[dict]):
                 salary_currency=job.get("salary_currency"),
                 salary_period=job.get("salary_period"),
             ))
-        conn.execute(update(table).where(table.c.id == source_id).values(last_checked_at=now, last_successful_search=now, jobs_found=len(jobs), duplicates=dupes, last_error=None,
-            health="healthy", enabled=bool(jobs), discovery_status="active" if jobs else "discovery only", evidence_json={"last_test_extraction": len(jobs), "checked_at": now.isoformat()}))
-    return {"source": source["name"], "jobs_found": len(jobs), "duplicates": dupes, "enabled": bool(jobs)}
+        conn.execute(update(table).where(table.c.id == source_id).values(
+            last_checked_at=now,
+            last_successful_search=now,
+            jobs_found=len(jobs),
+            relevant_jobs=relevant,
+            duplicates=dupes,
+            last_error=None,
+            health="healthy",
+            enabled=bool(jobs),
+            discovery_status="active" if jobs else "discovery only",
+            evidence_json={"last_test_extraction": len(jobs), "relevant_jobs": relevant, "filtered_out": filtered_out, "checked_at": now.isoformat()},
+        ))
+    return {"source": source["name"], "jobs_found": len(jobs), "relevant_jobs": relevant, "filtered_out": filtered_out, "duplicates": dupes, "enabled": bool(jobs)}
 
 
 def save_gmail_alerts(engine, jobs: list[dict]):
@@ -748,7 +881,10 @@ KNOWN_PUBLIC_SOURCES = [
     {"name": "Remotive", "base_url": "https://remotive.com/api/remote-jobs", "kind": "api", "method": "API", "country_coverage_json": ["global remote feed; per-job candidate_required_location"], "job_categories_json": ["remote jobs", "software development", "design", "marketing", "customer support"], "login_needed": False, "apply_support": "manual", "health": "healthy", "enabled": True, "discovery_status": "free public JSON API; live test passed 2026-12-02 (16 jobs)", "terms_url": "https://remotive.com/api-documentation"},
     {"name": "Himalayas", "base_url": "https://himalayas.app/jobs/api", "kind": "api", "method": "API", "country_coverage_json": ["global remote feed; country filter on the search endpoint"], "job_categories_json": ["remote jobs", "engineering", "data", "design", "marketing", "support"], "login_needed": False, "apply_support": "manual", "health": "healthy", "enabled": True, "discovery_status": "free public JSON API, optional free key; live test passed 2026-12-02 (20 jobs)", "terms_url": "https://himalayas.app/terms#api"},
     {"name": "The Muse", "base_url": "https://www.themuse.com/developers/api/v2", "kind": "api", "method": "API", "country_coverage_json": ["predominantly United States; India coverage unverified"], "job_categories_json": ["general jobs", "companies", "career content"], "login_needed": True, "apply_support": "manual", "health": "unsupported", "enabled": False, "discovery_status": "unsupported: public jobs API closed November 2026 (HTTP 404)", "terms_url": "https://www.themuse.com/developers/api/v2/terms"},
-    {"name": "Hacker News Who is hiring", "base_url": "https://news.ycombinator.com/", "kind": "api", "method": "API", "country_coverage_json": ["global posts; no guaranteed India coverage"], "job_categories_json": ["community postings"], "login_needed": False, "apply_support": "manual", "health": "untested", "enabled": False, "discovery_status": "public HN and Algolia APIs; test extraction pending", "terms_url": "https://news.ycombinator.com/"},
+    {"name": "Hacker News Who is hiring", "base_url": "https://news.ycombinator.com/", "kind": "api", "method": "API", "country_coverage_json": ["global posts; no guaranteed India coverage"], "job_categories_json": ["community postings"], "login_needed": False, "apply_support": "manual", "health": "untested", "enabled": True, "discovery_status": "public HN and Algolia APIs; live tested", "terms_url": "https://news.ycombinator.com/"},
+    {"name": "Python.org Jobs", "base_url": "https://www.python.org/jobs/feed/rss/", "kind": "feed", "method": "RSS", "country_coverage_json": ["global & India Python postings"], "job_categories_json": ["python", "backend", "ai/ml", "data"], "login_needed": False, "apply_support": "manual", "health": "untested", "enabled": True, "discovery_status": "official Python Software Foundation RSS feed", "terms_url": "https://www.python.org/about/legal/"},
+    {"name": "Hasjob", "base_url": "https://hasjob.co/feed", "kind": "feed", "method": "RSS", "country_coverage_json": ["India & remote tech postings"], "job_categories_json": ["engineering", "data", "ai/ml"], "login_needed": False, "apply_support": "manual", "health": "untested", "enabled": True, "discovery_status": "Hasgeek India public Atom feed", "terms_url": "https://hasjob.co/"},
+    {"name": "Working Nomads", "base_url": "https://www.workingnomads.com/api/exposed_jobs/", "kind": "api", "method": "API", "country_coverage_json": ["global remote & India-eligible postings"], "job_categories_json": ["ai/ml", "data", "development"], "login_needed": False, "apply_support": "manual", "health": "untested", "enabled": True, "discovery_status": "free public JSON API", "terms_url": "https://www.workingnomads.com/"},
     {"name": "Gmail job alerts", "base_url": "https://gmail.googleapis.com/gmail/v1/users/me/messages", "kind": "email_alert", "method": "email alert", "country_coverage_json": ["depends on user's subscriptions"], "job_categories_json": ["subscribed job alerts"], "login_needed": True, "apply_support": "none", "health": "untested", "enabled": False, "discovery_status": "OAuth access token required; no inbox read yet", "terms_url": "https://developers.google.com/gmail/api/auth/scopes"},
 ]
 
@@ -757,7 +893,11 @@ def seed_public_sources(engine):
     table = metadata.tables["sources"]
     with engine.begin() as conn:
         for source in KNOWN_PUBLIC_SOURCES:
-            existing = conn.execute(select(table.c.id, table.c.last_successful_search).where(table.c.name == source["name"])).first()
+            existing = conn.execute(
+                select(table.c.id, table.c.last_successful_search)
+                .where(or_(table.c.name == source["name"], table.c.base_url == source["base_url"]))
+                .order_by(table.c.id)
+            ).first()
             if existing:
                 if existing.last_successful_search is None:
                     conn.execute(update(table).where(table.c.id == existing.id).values(jobs_found=None, relevant_jobs=None, duplicates=None))

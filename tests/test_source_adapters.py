@@ -3,7 +3,7 @@ import urllib.error
 from pathlib import Path
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, func, insert, select
 
 from job_agent import sources
 from job_agent.db import metadata
@@ -284,6 +284,46 @@ def test_registry_seed_contains_tested_adapters():
         assert by_name[name]["login_needed"] is False
     assert by_name["The Muse"]["enabled"] is False
     assert by_name["The Muse"]["health"] == "unsupported"
+
+
+def test_public_source_seeding_is_idempotent_by_unique_url():
+    engine = create_engine("sqlite:///:memory:")
+    metadata.create_all(engine)
+    table = metadata.tables["sources"]
+    remote_ok = next(source for source in sources.KNOWN_PUBLIC_SOURCES if source["name"] == "Remote OK")
+    with engine.begin() as conn:
+        conn.execute(insert(table).values(name="remoteok.com", base_url=remote_ok["base_url"], enabled=False))
+
+    sources.seed_public_sources(engine)
+    sources.seed_public_sources(engine)
+
+    with engine.connect() as conn:
+        count = conn.execute(select(func.count()).select_from(table).where(table.c.base_url == remote_ok["base_url"])).scalar_one()
+        existing = conn.execute(select(table.c.name, table.c.enabled).where(table.c.base_url == remote_ok["base_url"])).one()
+    assert count == 1
+    assert existing.name == "remoteok.com"
+    assert existing.enabled is False
+
+
+def test_aggregator_fetch_reuses_alias_source_row_and_deduplicates_jobs():
+    engine = create_engine("sqlite:///:memory:")
+    metadata.create_all(engine)
+    source_table = metadata.tables["sources"]
+    job_table = metadata.tables["jobs"]
+    remote_ok = next(source for source in sources.KNOWN_PUBLIC_SOURCES if source["name"] == "Remote OK")
+    with engine.begin() as conn:
+        conn.execute(insert(source_table).values(name="remoteok.com", base_url=remote_ok["base_url"], enabled=False))
+    job = {"title": "Junior ML Engineer", "url": "https://remoteok.com/remote-jobs/123"}
+
+    first = sources.save_aggregator_run(engine, "RemoteOK", [job])
+    second = sources.save_aggregator_run(engine, "RemoteOK", [job])
+
+    with engine.connect() as conn:
+        source_count = conn.execute(select(func.count()).select_from(source_table).where(source_table.c.base_url == remote_ok["base_url"])).scalar_one()
+        job_count = conn.execute(select(func.count()).select_from(job_table)).scalar_one()
+    assert first["jobs_found"] == 1 and first["duplicates"] == 0
+    assert second["jobs_found"] == 1 and second["duplicates"] == 1
+    assert source_count == 1 and job_count == 1
 
 
 def test_save_aggregator_run_accepts_cli_aliases():

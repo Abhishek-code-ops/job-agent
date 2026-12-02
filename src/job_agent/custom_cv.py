@@ -417,16 +417,35 @@ def _save_cv(engine, content, family, job_id, source_cv_id, score, report):
 
 
 def generate_job_cv(job_id: int, threshold=65, engine=None, llm=None) -> dict:
+    from . import domain_filter
+
     engine = engine or make_engine()
     jobs, companies, families = metadata.tables["jobs"], metadata.tables["companies"], metadata.tables["role_families"]
     with engine.connect() as conn:
-        row = conn.execute(select(jobs.c.id, jobs.c.title, jobs.c.description, jobs.c.company_id, companies.c.name.label("company_name")).select_from(jobs.outerjoin(companies, jobs.c.company_id == companies.c.id)).where(jobs.c.id == job_id)).mappings().first()
+        row = conn.execute(select(jobs.c.id, jobs.c.title, jobs.c.description, jobs.c.location_json, jobs.c.company_id, companies.c.name.label("company_name")).select_from(jobs.outerjoin(companies, jobs.c.company_id == companies.c.id)).where(jobs.c.id == job_id)).mappings().first()
+        domain_profile = domain_filter.load_domain_profile(conn)
     if not row:
         raise CVPolicyError("Job not found")
+    enforce_domain = bool(domain_profile.location and domain_profile.enabled_role_families and domain_profile.verified_skills)
+    assessment = None
+    if enforce_domain:
+        assessment = domain_filter.assess_job_domain(
+            title=row["title"],
+            description=row["description"] or "",
+            location=row["location_json"],
+            company=row["company_name"] or "",
+            domain_profile=domain_profile,
+        )
+        if not assessment.in_domain:
+            audit_event(engine, "cv_job_skipped_off_domain", "job", job_id, "skipped", {"reasons": assessment.reasons, "score": assessment.score})
+            return {"status": "off domain", "job_id": job_id, "match_score": assessment.score, "reasons": assessment.reasons}
     fam_name = role_family_for_title(row["title"], list(ROLE_FAMILIES))
     with engine.connect() as conn:
         enabled_names = conn.execute(select(families.c.name).where(families.c.enabled.is_(True)).order_by(families.c.name)).scalars().all()
-        fam_name = role_family_for_title(row["title"], enabled_names)
+        if assessment and assessment.role_family and assessment.role_family in enabled_names:
+            fam_name = assessment.role_family
+        else:
+            fam_name = role_family_for_title(row["title"], enabled_names)
         family = conn.execute(select(families).where(families.c.name == fam_name, families.c.enabled.is_(True))).mappings().first()
         base = conn.execute(select(metadata.tables["cvs"]).where(metadata.tables["cvs"].c.id == (family["base_cv_id"] if family else None), metadata.tables["cvs"].c.approval_status == "approved")).mappings().first() if family else None
     if not family or not base:
@@ -436,6 +455,9 @@ def generate_job_cv(job_id: int, threshold=65, engine=None, llm=None) -> dict:
     base_facts = [f for f in facts if int(f["id"]) in base_ids]
     text = f"{row['title']}\n{row['description'] or ''}"
     score, gaps = match_score_and_gaps(text, base_facts)
+    if assessment is not None and assessment.in_domain:
+        score = max(score, assessment.score)
+        gaps = assessment.missing_skills or gaps
     if score < threshold:
         audit_event(engine, "cv_job_skipped_threshold", "job", job_id, "skipped", {"match_score": score, "threshold": threshold, "gap_count": len(gaps)})
         return {"status": "below threshold", "job_id": job_id, "family": fam_name, "match_score": score, "threshold": threshold, "gaps": gaps}
