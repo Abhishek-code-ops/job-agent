@@ -104,10 +104,22 @@ class DailyRun:
                     jobs = fetch_gmail_alerts(credentials.token)
                     result = save_gmail_alerts(engine, jobs)
                 else:
-                    result = inspect_website(row["base_url"], activate=True, engine=engine)
-                    result = {"source": name, "status": result["status"], "jobs_found": result["job_count"], "enabled": result["enabled"]}
-                outcomes.append({"source": name, "status": "ok", **result})
-                self._audit(engine, "source_fetched", "source", row["id"], "success", {"jobs_found": int(result.get("jobs_found", result.get("job_count", 0)) or 0)})
+                    inspection = inspect_website(row["base_url"], activate=True, engine=engine)
+                    errors = inspection.get("errors", [])
+                    status = "failed" if any(str(error).startswith("page fetch:") for error in errors) else "ok"
+                    result = {
+                        "source": name,
+                        "status": status,
+                        "discovery_status": inspection["status"],
+                        "jobs_found": inspection["job_count"],
+                        "enabled": inspection["enabled"],
+                        "errors": errors,
+                    }
+                outcomes.append({"source": name, **result})
+                if result.get("status") == "failed":
+                    self._audit(engine, "source_fetch_failed", "source", row["id"], "failed", {"error_count": len(result.get("errors", []))})
+                else:
+                    self._audit(engine, "source_fetched", "source", row["id"], "success", {"jobs_found": int(result.get("jobs_found", result.get("job_count", 0)) or 0)})
                 self.logger.info("SOURCE %s %s", name, json.dumps(result, default=str, ensure_ascii=False))
             except Exception as exc:
                 outcomes.append({"source": name, "status": "failed", "error": f"{type(exc).__name__}: {exc}"})

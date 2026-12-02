@@ -54,6 +54,28 @@ def test_daily_fetch_score_and_linkedin_draft_write_audit(tmp_path, monkeypatch)
             handler.close()
 
 
+def test_daily_fetch_reports_and_audits_inspection_transport_error(tmp_path, monkeypatch):
+    engine = _engine()
+    sources = metadata.tables["sources"]
+    with engine.begin() as conn:
+        conn.execute(insert(sources).values(name="Example board", base_url="https://jobs.example.com", method="browser", enabled=True))
+    monkeypatch.setattr(daily, "ROOT", tmp_path)
+    monkeypatch.setattr(daily, "initialize", lambda: engine)
+    monkeypatch.setattr(daily, "inspect_website", lambda *_args, **_kwargs: {
+        "status": "discovery only", "job_count": 0, "enabled": False,
+        "errors": ["page fetch: URLError: DNS lookup failed"],
+    })
+    run = daily.DailyRun(dry_run=True)
+    try:
+        result = run.fetch()
+        assert result["sources_failed"] == 1
+        assert result["sources"][0]["errors"] == ["page fetch: URLError: DNS lookup failed"]
+        assert "source_fetch_failed" in _actions(engine)
+    finally:
+        for handler in run.logger.handlers:
+            handler.close()
+
+
 def test_scoring_checks_pause_between_each_job(tmp_path, monkeypatch):
     engine = _engine()
     _job(engine, "Python FastAPI Developer")

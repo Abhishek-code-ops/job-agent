@@ -15,7 +15,7 @@ def _create_empty_db(db_file: Path) -> None:
     conn = sqlite3.connect(db_file)
     conn.executescript(
         """
-        CREATE TABLE sources (id INTEGER PRIMARY KEY, name TEXT, kind TEXT, base_url TEXT, terms_url TEXT, enabled INTEGER, adapter_key TEXT, last_checked_at TEXT);
+        CREATE TABLE sources (id INTEGER PRIMARY KEY, name TEXT, kind TEXT, base_url TEXT, terms_url TEXT, method TEXT, login_needed INTEGER, apply_support TEXT, country_coverage_json TEXT, job_categories_json TEXT, last_successful_search TEXT, jobs_found INTEGER, relevant_jobs INTEGER, duplicates INTEGER, last_error TEXT, health TEXT, enabled INTEGER, discovery_status TEXT, evidence_json TEXT, adapter_key TEXT, last_checked_at TEXT);
         CREATE TABLE companies (id INTEGER PRIMARY KEY, name TEXT);
         CREATE TABLE jobs (id INTEGER PRIMARY KEY, source_id INTEGER, external_id TEXT, company_id INTEGER, title TEXT, canonical_url TEXT, location_json TEXT, salary_min INTEGER, salary_max INTEGER, salary_currency TEXT, salary_period TEXT, employment_type TEXT, remote_mode TEXT, description TEXT, posted_at TEXT, source_updated_at TEXT, status TEXT, content_hash TEXT);
         CREATE TABLE applications (id INTEGER PRIMARY KEY, job_id INTEGER, status TEXT, applied_at TEXT, cv_id INTEGER, cover_letter_document_id INTEGER, submission_mode TEXT, external_reference TEXT);
