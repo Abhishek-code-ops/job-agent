@@ -1,4 +1,5 @@
 from datetime import datetime, timezone, timedelta
+import base64
 import json
 
 import pytest
@@ -7,8 +8,9 @@ from sqlalchemy import create_engine, insert, select
 from job_agent.db import metadata
 from job_agent.email_agent import (
     EmailPolicyError, _mark_bounce, _reconcile_reply, add_do_not_contact,
-    approve_and_send, classify_message, create_cold_email_draft,
-    create_due_followup_drafts, is_bounce, is_opt_out,
+    approve_and_send, cancel_draft, classify_message, create_cold_email_draft,
+    create_due_followup_drafts, create_reply_draft, is_bounce, is_opt_out,
+    sync_inbox,
 )
 
 
@@ -25,6 +27,52 @@ class FakeGmail:
         return {"id": "sent-message", "threadId": "thread-1"}
     def delete_draft(self, draft_id):
         self.deleted.append(draft_id)
+
+
+def gmail_payload(message_id, *, sender="recruiter@example.com", subject="Recruiter", body="Hello", received=None):
+    received = received or datetime.now(timezone.utc)
+    return {
+        "id": message_id,
+        "threadId": f"thread-{message_id}",
+        "internalDate": str(int(received.timestamp() * 1000)),
+        "payload": {
+            "headers": [
+                {"name": "Subject", "value": subject},
+                {"name": "From", "value": sender},
+                {"name": "To", "value": "me@example.com"},
+                {"name": "Message-ID", "value": f"<{message_id}@example.com>"},
+            ],
+            "mimeType": "text/plain",
+            "body": {"data": base64.urlsafe_b64encode(body.encode()).decode().rstrip("=")},
+        },
+    }
+
+
+class FakeInboxGmail(FakeGmail):
+    def __init__(self, messages):
+        super().__init__()
+        self.messages = {message["id"]: message for message in messages}
+        self.list_calls = 0
+
+    def list_messages(self, query, limit):
+        self.list_calls += 1
+        return [{"id": message_id} for message_id in self.messages]
+
+    def get_message(self, message_id):
+        return self.messages[message_id]
+
+
+class FakeClassifier:
+    def __init__(self, label="rejection", reply="Thanks, I am available."):
+        self.label = label
+        self.reply = reply
+        self.calls = []
+
+    def generate(self, prompt, **kwargs):
+        self.calls.append(prompt)
+        if "Classify this email" in prompt:
+            return {"response": json.dumps({"label": self.label, "confidence": "high"})}
+        return {"response": self.reply}
 
 
 def database():
@@ -151,3 +199,98 @@ def test_optout_cancels_pending_followup_and_suppresses_sender():
         assert conn.execute(select(outbox.c.status).where(outbox.c.id == followup_id)).scalar_one() == "cancelled"
         assert conn.execute(select(metadata.tables["do_not_contact"].c.reason).where(metadata.tables["do_not_contact"].c.email == "recruiter@example.com")).scalar_one() == "opt_out"
     assert gmail.deleted == ["remote-draft"]
+
+
+def test_sync_inbox_pause_before_backfill_does_not_mutate_or_read():
+    engine = database()
+    inbox = metadata.tables["email_inbox"]
+    with engine.begin() as conn:
+        conn.execute(insert(inbox).values(provider_message_id="paused-1", subject="Hello", body_text="Body", classification="recruiter", received_at=datetime.now(timezone.utc)))
+
+    class NoRead(FakeGmail):
+        def list_messages(self, query, limit):
+            raise AssertionError("Gmail must not be read while paused")
+
+    result = sync_inbox(engine, NoRead(), continue_check=lambda: False)
+    assert result["status"] == "paused"
+    assert result["previously_stored_enriched"] == 0
+    with engine.connect() as conn:
+        assert conn.execute(select(metadata.tables["emails"].c.id)).first() is None
+
+
+def test_sync_inbox_pause_midway_returns_paused_and_stops_reading():
+    engine = database()
+    gmail = FakeInboxGmail([gmail_payload("m1"), gmail_payload("m2")])
+    checks = iter([True, True, True, False])
+    result = sync_inbox(engine, gmail, llm=FakeClassifier(label="rejection"), continue_check=lambda: next(checks))
+    assert result["status"] == "paused"
+    assert result["new_messages"] == 1
+    assert gmail.list_calls == 1
+    with engine.connect() as conn:
+        assert len(conn.execute(select(metadata.tables["email_inbox"].c.id)).all()) == 1
+
+
+def test_reply_draft_requires_confirmed_name_and_honors_dnc():
+    engine, gmail = database(), FakeGmail()
+    inbox = metadata.tables["email_inbox"]
+    with engine.begin() as conn:
+        inbox_id = conn.execute(insert(inbox).values(
+            provider_message_id="reply-1", provider_thread_id="thread-1", sender="recruiter@example.com",
+            subject="Interview", body_text="Are you available?", classification="recruiter",
+            received_at=datetime.now(timezone.utc), message_id_header="<reply-1@example.com>",
+        )).inserted_primary_key[0]
+    llm = FakeClassifier()
+    with pytest.raises(EmailPolicyError, match="Confirm your name"):
+        create_reply_draft(engine, inbox_id, gmail, llm)
+    with engine.begin() as conn:
+        conn.execute(insert(metadata.tables["profile_fields"]).values(field_key="full_name", value_json="Test Candidate", verification_state="confirmed"))
+    add_do_not_contact(engine, "recruiter@example.com", "user_request", "test")
+    with pytest.raises(EmailPolicyError, match="do-not-contact"):
+        create_reply_draft(engine, inbox_id, gmail, llm)
+    assert gmail.created == []
+
+
+def test_reply_draft_rejects_optout_body():
+    engine, gmail = database(), FakeGmail()
+    inbox = metadata.tables["email_inbox"]
+    with engine.begin() as conn:
+        conn.execute(insert(metadata.tables["profile_fields"]).values(field_key="full_name", value_json="Test Candidate", verification_state="confirmed"))
+        inbox_id = conn.execute(insert(inbox).values(
+            provider_message_id="reply-2", provider_thread_id="thread-2", sender="recruiter@example.com",
+            subject="Re: role", body_text="Please do not contact me again.", classification="recruiter",
+            received_at=datetime.now(timezone.utc),
+        )).inserted_primary_key[0]
+    with pytest.raises(EmailPolicyError, match="opted out"):
+        create_reply_draft(engine, inbox_id, gmail, FakeClassifier())
+    assert gmail.created == []
+
+
+def test_cancel_draft_audits_and_deletes_gmail_draft():
+    engine, gmail = database(), FakeGmail()
+    outbox = metadata.tables["email_outbox"]
+    with engine.begin() as conn:
+        draft_id = conn.execute(insert(outbox).values(
+            message_kind="cold", recipient_email="recruiter@example.com", dedupe_key="cancel:1",
+            subject="s", body="b", status="pending approval", gmail_draft_id="remote-draft",
+        )).inserted_primary_key[0]
+    assert cancel_draft(engine, draft_id, gmail) == {"id": draft_id, "status": "cancelled"}
+    assert gmail.deleted == ["remote-draft"]
+    with engine.connect() as conn:
+        assert conn.execute(select(outbox.c.status).where(outbox.c.id == draft_id)).scalar_one() == "cancelled"
+        assert "email_draft_cancelled" in set(conn.execute(select(metadata.tables["audit_log"].c.action)).scalars())
+    with pytest.raises(EmailPolicyError, match="pending draft"):
+        cancel_draft(engine, draft_id, gmail)
+
+
+def test_followup_requires_confirmed_name():
+    engine, gmail = database(), FakeGmail()
+    outbox = metadata.tables["email_outbox"]
+    now = datetime.now(timezone.utc)
+    with engine.begin() as conn:
+        conn.execute(insert(outbox).values(
+            message_kind="cold", recipient_email="recruiter@example.com", dedupe_key="followup:no-name",
+            subject="s", body="b", status="sent", gmail_thread_id="t", sent_at=now - timedelta(days=6),
+        ))
+    with pytest.raises(EmailPolicyError, match="Confirm your name"):
+        create_due_followup_drafts(engine, gmail, now=now)
+    assert gmail.created == []

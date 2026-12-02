@@ -76,18 +76,10 @@ async def approve_email(draft_id: int, request: Request):
 @app.post("/email/{draft_id}/cancel")
 async def cancel_email(draft_id: int, request: Request):
     await _require_nonce(request)
-    table = metadata.tables["email_outbox"]
-    engine = make_engine()
-    with engine.begin() as conn:
-        row = conn.execute(select(table.c.gmail_draft_id, table.c.status).where(table.c.id == draft_id)).first()
-        if not row or row.status != "pending approval":
-            raise HTTPException(404, "Pending draft not found")
-        conn.execute(table.update().where(table.c.id == draft_id).values(status="cancelled"))
-    if row.gmail_draft_id:
-        try:
-            email_agent.GmailAPI().delete_draft(row.gmail_draft_id)
-        except Exception:
-            pass
+    try:
+        email_agent.cancel_draft(make_engine(), draft_id, email_agent.GmailAPI())
+    except email_agent.EmailPolicyError as exc:
+        raise HTTPException(404, str(exc)) from exc
     return RedirectResponse("/email", status_code=303)
 
 

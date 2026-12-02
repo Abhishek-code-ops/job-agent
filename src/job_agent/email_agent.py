@@ -212,7 +212,7 @@ def extract_job_context(engine, subject: str, body: str) -> dict:
             "company": unique[job_id]["company_name"] if job_id is not None else None}
 
 
-def enrich_stored_inbox(engine=None) -> int:
+def enrich_stored_inbox(engine=None, continue_check=None) -> int:
     """Backfill extraction/matches for Phase 7 inbox rows already stored locally."""
     engine = engine or make_engine()
     inbox, emails = metadata.tables["email_inbox"], metadata.tables["emails"]
@@ -221,6 +221,8 @@ def enrich_stored_inbox(engine=None) -> int:
             .select_from(inbox.outerjoin(emails, emails.c.provider_id == inbox.c.provider_message_id)).where(emails.c.id.is_(None))).mappings().all()
     count = 0
     for row in rows:
+        if continue_check is not None and not continue_check():
+            break
         context = extract_job_context(engine, row["subject"] or "", row["body_text"] or "")
         with engine.begin() as conn:
             conn.execute(insert(emails).values(provider_id=row["provider_message_id"], thread_id=row["provider_thread_id"], received_at=row["received_at"], sender=row["sender"], subject=row["subject"], classification=row["classification"], extracted_json=context, application_id=context["application_id"]))
@@ -360,7 +362,14 @@ def create_reply_draft(engine, inbox_row_id: int, gmail: GmailAPI, llm=None) -> 
         item = conn.execute(select(inbox).where(inbox.c.id == inbox_row_id)).mappings().first()
     if not item or item["classification"] not in {"recruiter", "interview invite", "info request"}:
         raise EmailPolicyError("Only recruiter, interview invite, or information request mail can receive a reply draft")
+    if is_opt_out(f"{item['subject']}\n{item['body_text'] or ''}"):
+        raise EmailPolicyError("Sender opted out; no reply draft is allowed")
+    with engine.connect() as conn:
+        if _dnc_exists(conn, item["sender"]):
+            raise EmailPolicyError("Sender is on the do-not-contact list")
     name, _ = _confirmed_profile(engine)
+    if not name:
+        raise EmailPolicyError("Confirm your name before drafting replies")
     prompt = ("Write a brief, natural, polite reply in the tone of a final-year student. Use only the incoming email and the confirmed name below. "
               "Do not invent availability, qualifications, salary, work authorization, or commitments. Ask a clarifying question if needed. "
               "Return only the reply body, under 120 words.\n"
@@ -431,6 +440,30 @@ def approve_and_send(engine, outbox_id: int, gmail: GmailAPI, *, daily_cap=20, n
     return {"id": outbox_id, "status": "sent", "message_id": sent.get("id")}
 
 
+def cancel_draft(engine, outbox_id: int, gmail: GmailAPI | None = None) -> dict:
+    """Cancel one pending local draft and best-effort delete its Gmail draft."""
+    outbox = metadata.tables["email_outbox"]
+    with engine.begin() as conn:
+        item = conn.execute(select(outbox.c.gmail_draft_id, outbox.c.status).where(outbox.c.id == outbox_id)).mappings().first()
+        if not item or item["status"] != "pending approval":
+            raise EmailPolicyError("Only a pending draft can be cancelled")
+        updated = conn.execute(update(outbox).where(outbox.c.id == outbox_id, outbox.c.status == "pending approval")
+                               .values(status="cancelled", last_error="Cancelled by user")).rowcount
+        if not updated:
+            raise EmailPolicyError("Only a pending draft can be cancelled")
+    remote_error = None
+    if item["gmail_draft_id"] and gmail:
+        try:
+            gmail.delete_draft(item["gmail_draft_id"])
+        except Exception as exc:
+            remote_error = type(exc).__name__
+    _audit_email(engine, "email_draft_cancelled", "email_outbox", outbox_id, "cancelled", {"remote_delete_failed": remote_error is not None})
+    result = {"id": outbox_id, "status": "cancelled"}
+    if remote_error:
+        result["remote_delete_error"] = remote_error
+    return result
+
+
 def add_do_not_contact(engine, address: str, reason: str, evidence: str | None = None, gmail: GmailAPI | None = None):
     email = normalize_email(address)
     if not email:
@@ -496,15 +529,25 @@ def sync_inbox(engine=None, gmail: GmailAPI | None = None, llm=None, query="in:i
     engine = engine or make_engine()
     gmail = gmail or GmailAPI()
     inbox = metadata.tables["email_inbox"]
-    backfilled = enrich_stored_inbox(engine)
-    created, duplicates, classified, matched, errors = 0, 0, 0, 0, []
-    if continue_check is not None and not continue_check():
+    def _paused():
+        return continue_check is not None and not continue_check()
+    # Check the pause switch before any local mutation so an emergency stop cannot
+    # still enrich or store inbox rows after it has been activated.
+    if _paused():
         _audit_email(engine, "inbox_processing_paused", "email_inbox", None, "paused", {})
+        return {"new_messages": 0, "duplicates_skipped": 0, "classified": 0, "application_matches": 0,
+                "previously_stored_enriched": 0, "errors": [], "status": "paused"}
+    backfilled = enrich_stored_inbox(engine, continue_check=continue_check)
+    created, duplicates, classified, matched, errors = 0, 0, 0, 0, []
+    paused_mid_run = False
+    if _paused():
+        _audit_email(engine, "inbox_processing_paused", "email_inbox", None, "paused", {"created": 0, "previously_stored_enriched": backfilled})
         return {"new_messages": 0, "duplicates_skipped": 0, "classified": 0, "application_matches": 0,
                 "previously_stored_enriched": backfilled, "errors": [], "status": "paused"}
     for ref in gmail.list_messages(query, limit):
-        if continue_check is not None and not continue_check():
+        if _paused():
             _audit_email(engine, "inbox_processing_paused", "email_inbox", None, "paused", {"created": created})
+            paused_mid_run = True
             break
         message_id = ref.get("id")
         if not message_id:
@@ -543,7 +586,10 @@ def sync_inbox(engine=None, gmail: GmailAPI | None = None, llm=None, query="in:i
                     conn.execute(insert(audit).values(actor="local_user", action="gmail_message_processing_failed", entity_type="email_inbox", entity_id=None, occurred_at=datetime.now(timezone.utc), outcome="error", details_redacted_json={"error_type": type(exc).__name__}))
             except Exception:
                 pass
-    return {"new_messages": created, "duplicates_skipped": duplicates, "classified": classified, "application_matches": matched, "previously_stored_enriched": backfilled, "errors": errors}
+    result = {"new_messages": created, "duplicates_skipped": duplicates, "classified": classified, "application_matches": matched, "previously_stored_enriched": backfilled, "errors": errors}
+    if paused_mid_run:
+        result["status"] = "paused"
+    return result
 
 
 def create_due_followup_drafts(engine=None, gmail: GmailAPI | None = None, *, now=None, continue_check=None) -> dict:
@@ -552,6 +598,11 @@ def create_due_followup_drafts(engine=None, gmail: GmailAPI | None = None, *, no
     with engine.connect() as conn:
         rows = conn.execute(select(outbox).where(outbox.c.message_kind == "cold", outbox.c.status == "sent", outbox.c.sent_at <= now - timedelta(days=5), outbox.c.replied_at.is_(None), outbox.c.bounced_at.is_(None))).mappings().all()
     drafted = []
+    name = ""
+    if rows:
+        name, _ = _confirmed_profile(engine)
+        if not name:
+            raise EmailPolicyError("Confirm your name before drafting follow-ups")
     for item in rows:
         if continue_check is not None and not continue_check():
             _audit_email(engine, "followup_processing_paused", "email_outbox", None, "paused", {"drafted": len(drafted)})
@@ -561,7 +612,6 @@ def create_due_followup_drafts(engine=None, gmail: GmailAPI | None = None, *, no
         with engine.connect() as conn:
             if _dnc_exists(conn, address) or conn.execute(select(outbox.c.id).where(outbox.c.dedupe_key == dedupe)).first():
                 continue
-        name, _ = _confirmed_profile(engine)
         body = (f"Hi {item['recipient_name'].split()[0] if item['recipient_name'] else 'there'},\n\nI’m following up once on my earlier message about the {item['role_key']} role. "
                 "If you’d prefer no further messages, let me know and I’ll respect that.\n\nBest,\n" + name)
         subject = item["subject"] if item["subject"].lower().startswith("re:") else f"Re: {item['subject']}"
