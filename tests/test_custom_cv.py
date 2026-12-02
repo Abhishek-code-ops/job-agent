@@ -144,6 +144,39 @@ def test_unconfirmed_fact_cannot_be_marked_self_reported():
         raise AssertionError("pending facts must not be promoted to an allowed CV status")
 
 
+def test_pipeline_application_preparation_uses_verified_cv_facts(tmp_path, monkeypatch):
+    engine = _engine()
+    _seed_confirmed_facts(engine)
+    custom_cv.seed_role_families(engine)
+    monkeypatch.setattr(custom_cv, "ROOT", tmp_path)
+    families = metadata.tables["role_families"]
+    with engine.connect() as conn:
+        family_id = conn.execute(select(families.c.id).where(families.c.name == "Python Backend (FastAPI) Developer")).scalar_one()
+    base = custom_cv.generate_base_cv(family_id, engine, LocalFakeOllama())
+    custom_cv.approve_cv(base["id"], engine)
+    companies, jobs = metadata.tables["companies"], metadata.tables["jobs"]
+    with engine.begin() as conn:
+        company_id = conn.execute(insert(companies).values(name="Example Co", domain="example.com")).inserted_primary_key[0]
+        job_id = conn.execute(insert(jobs).values(company_id=company_id, title="Python FastAPI Developer",
+            description="Python FastAPI backend role", canonical_url="https://jobs.example.com/1", status="open")).inserted_primary_key[0]
+    cv = custom_cv.generate_job_cv(job_id, threshold=50, engine=engine, llm=LocalFakeOllama())
+    assert cv["status"] == "pending approval" and cv["verification"]["passed"]
+    prepared = custom_cv.prepare_application_for_cv(cv["id"], engine)
+    assert prepared["status"] == "draft"
+    assert prepared["verification"]["passed"]
+    app = metadata.tables["applications"]
+    with engine.connect() as conn:
+        row = conn.execute(select(app).where(app.c.id == prepared["application_id"])).mappings().one()
+        doc = conn.execute(select(metadata.tables["documents"]).where(metadata.tables["documents"].c.id == row["cover_letter_document_id"])).mappings().one()
+    assert row["status"] == "draft" and row["cv_id"] is None
+    assert (tmp_path / doc["storage_path"]).exists()
+    mapping_path = tmp_path / doc["extracted_text_ref"]
+    assert '"verified": true' in mapping_path.read_text(encoding="utf-8")
+    with engine.connect() as conn:
+        actions = set(conn.execute(select(metadata.tables["audit_log"].c.action)).scalars())
+    assert {"cv_generated", "application_prepared"} <= actions
+
+
 def test_custom_cv_dashboard_lists_families_and_fact_bank(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
     import importlib

@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import sqlite3
 import sys
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -18,6 +19,10 @@ from job_agent.ats import (
     load_verified_profile,
 )
 from job_agent.ats.base import detect_blocker, detect_confirmation, is_sensitive_question
+from job_agent.ats.base import PlatformFiller
+from job_agent.ats.profile import VerifiedProfile
+from job_agent.db import metadata
+from sqlalchemy import create_engine, select
 
 
 def test_detect_platform_and_get_filler():
@@ -118,3 +123,41 @@ def test_detect_blocker_and_confirmation():
     unconfirmed_page = _FakePage("<form></form>", "Something went wrong, please try again.")
     confirmed2, _, _ = detect_confirmation(unconfirmed_page)
     assert confirmed2 is False
+
+
+def test_form_fill_and_explicit_submission_paths_are_audited(tmp_path, monkeypatch):
+    import playwright.sync_api
+
+    class Page(_FakePage):
+        def set_default_timeout(self, _value): pass
+        def set_default_navigation_timeout(self, _value): pass
+        def goto(self, *_args, **_kwargs): pass
+        def wait_for_timeout(self, _value): pass
+        def evaluate(self, _script): return None
+        def screenshot(self, path, **_kwargs): Path(path).write_bytes(b"test image")
+
+    page = Page("<form></form>", "Application form")
+
+    class Browser:
+        def new_context(self): return SimpleNamespace(new_page=lambda: page)
+        def close(self): pass
+
+    class Filler(PlatformFiller):
+        platform_name = "test"
+        def fill_platform_form(self, _page, _profile, result): result.filled_fields["name"] = "Test Candidate"
+        def submit_form(self, _page): page._text = "Thank you for applying!"
+
+    class PlaywrightContext:
+        def __enter__(self):
+            return SimpleNamespace(chromium=SimpleNamespace(launch=lambda **_kwargs: Browser()))
+        def __exit__(self, *_args): pass
+
+    monkeypatch.setattr(playwright.sync_api, "sync_playwright", lambda: PlaywrightContext())
+    engine = create_engine("sqlite:///:memory:", future=True)
+    metadata.create_all(engine)
+    result = Filler().run("https://jobs.example.com/apply", VerifiedProfile(), tmp_path,
+                          approved=True, engine=engine)
+    assert result.status == "applied"
+    with engine.connect() as conn:
+        actions = set(conn.execute(select(metadata.tables["audit_log"].c.action)).scalars())
+    assert {"form_fill_started", "form_filled", "application_submission_started", "application_submitted"} <= actions

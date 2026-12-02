@@ -1033,6 +1033,8 @@ def applications_mark_submitted_route(app_id: int):
         conn.commit()
     finally:
         conn.close()
+    tier5._audit(tier5.make_engine(config.database_url), "application_submission_recorded", "application", app_id,
+                 outcome="user_reported", details={"source": "dashboard_status_action"})
     return RedirectResponse("/applications?tab=tracker", status_code=303)
 
 
@@ -1333,7 +1335,8 @@ def settings_backup_route():
 def settings_emergency_stop():
     from .db import make_engine
     engine = make_engine(config.database_url)
-    paused = ("fetch", "email_drafts", "inbox_processing", "followups", "analytics", "notifications")
+    paused = ("fetch", "scoring", "tailoring", "application_preparation", "linkedin_drafts",
+              "email_drafts", "inbox_processing", "followups", "analytics", "notifications")
     for wf in paused:
         tier5.set_automation(wf, False, engine)
     tier5._audit(engine, "emergency_stop_triggered", "automation", None, details={"paused_workflows": list(paused)})

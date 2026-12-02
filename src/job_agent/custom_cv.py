@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import html
+import hashlib
 import json
 import re
 import zipfile
@@ -457,18 +458,108 @@ def generate_job_cv(job_id: int, threshold=65, engine=None, llm=None) -> dict:
     return {"status": "pending approval" if report["passed"] else "blocked", **saved, "company": row["company_name"], "title": row["title"], "gaps": gaps}
 
 
-def generate_eligible_job_cvs(threshold=65, engine=None, llm=None) -> list[dict]:
+def generate_eligible_job_cvs(threshold=65, engine=None, llm=None, continue_check=None) -> list[dict]:
     engine = engine or make_engine()
     jobs = metadata.tables["jobs"]
     with engine.connect() as conn:
         ids = conn.execute(select(jobs.c.id).where(jobs.c.status == "open").order_by(jobs.c.id)).scalars().all()
     results = []
     for job_id in ids:
+        if continue_check is not None and not continue_check():
+            results.append({"job_id": job_id, "status": "paused"})
+            break
         try:
             results.append(generate_job_cv(job_id, threshold=threshold, engine=engine, llm=llm))
         except Exception as exc:
             results.append({"job_id": job_id, "status": "failed", "error": f"{type(exc).__name__}: {exc}"})
     return results
+
+
+def prepare_application_for_cv(cv_id: int, engine=None) -> dict:
+    """Create a verified, local application draft and cover letter from a job CV."""
+    engine = engine or make_engine()
+    cvs, jobs, companies = (metadata.tables[name] for name in ("cvs", "jobs", "companies"))
+    applications, documents = metadata.tables["applications"], metadata.tables["documents"]
+    with engine.connect() as conn:
+        row = conn.execute(
+            select(cvs.c.id, cvs.c.job_id, cvs.c.role_family, cvs.c.approval_status,
+                   cvs.c.structured_content_json, cvs.c.fact_ids_json, jobs.c.title,
+                   companies.c.name.label("company_name"))
+            .select_from(cvs.join(jobs, cvs.c.job_id == jobs.c.id)
+                         .outerjoin(companies, jobs.c.company_id == companies.c.id))
+            .where(cvs.c.id == cv_id)
+        ).mappings().first()
+    if not row or row["approval_status"] not in {"pending approval", "approved"}:
+        raise CVPolicyError("Application preparation requires a verified, reviewable job CV")
+    content = row["structured_content_json"] or {}
+    facts = allowed_facts(engine)
+    cv_report = verify_cv_content(content, facts)
+    if not cv_report["passed"]:
+        audit_event(engine, "application_preparation_blocked", "cv", cv_id, "blocked", {"error_count": len(cv_report["errors"])})
+        raise CVPolicyError("CV failed the fact verification pass")
+    job_id = int(row["job_id"])
+    with engine.connect() as conn:
+        existing = conn.execute(select(applications.c.id, applications.c.status, applications.c.cover_letter_document_id)
+                                .where(applications.c.job_id == job_id)).mappings().first()
+    if existing:
+        audit_event(engine, "application_preparation_duplicate_skipped", "application", int(existing["id"]), "skipped", {"job_id": job_id})
+        return {"status": "already prepared", "application_id": int(existing["id"]),
+                "cover_letter_document_id": existing["cover_letter_document_id"]}
+
+    mapped_items = []
+    for item in content.get("summary", []):
+        if item.get("text"):
+            mapped_items.append({"text": str(item["text"]), "fact_ids": item.get("fact_ids", [])})
+    for section in content.get("sections", []):
+        if section.get("heading") in {"Projects", "Experience", "Education", "Publications", "Links"}:
+            for item in section.get("items", []):
+                if item.get("text"):
+                    mapped_items.append({"text": str(item["text"]), "fact_ids": item.get("fact_ids", [])})
+    mapped_items = mapped_items[:4]
+    letter_content = {"summary": mapped_items}
+    if content.get("name"):
+        letter_content["name"] = content["name"]
+    letter_report = verify_cv_content(letter_content, facts)
+    if not letter_report["passed"]:
+        audit_event(engine, "application_preparation_blocked", "cv", cv_id, "blocked", {"error_count": len(letter_report["errors"])})
+        raise CVPolicyError("Cover letter failed the fact verification pass")
+
+    company = str(row["company_name"] or "the company")
+    title = str(row["title"] or "the role")
+    letter_lines = [f"Application for {title} at {company}", "", f"Dear {company} hiring team,", "",
+                    f"I am applying for the {title} position.", ""]
+    letter_lines.extend(f"- {item['text']}" for item in mapped_items)
+    if content.get("name") and content["name"].get("text"):
+        letter_lines.extend(["", "Sincerely,", str(content["name"]["text"])])
+    body = "\n".join(letter_lines).strip() + "\n"
+    mapping = {"job_id": job_id, "role_family": row["role_family"], "cv_id": int(cv_id),
+               "fact_ids": letter_report["fact_ids"], "mapping": letter_report["mapping"],
+               "verified": letter_report["passed"], "job_fields": {"title": title, "company": company}}
+    folder = ROOT / "data" / "cover_letters"
+    folder.mkdir(parents=True, exist_ok=True)
+    letter_path = folder / f"job_{job_id}_cv_{cv_id}.txt"
+    mapping_path = folder / f"job_{job_id}_cv_{cv_id}.verification.json"
+    letter_path.write_text(body, encoding="utf-8")
+    mapping_path.write_text(json.dumps(mapping, ensure_ascii=False, indent=2), encoding="utf-8")
+    with engine.begin() as conn:
+        document_id = conn.execute(insert(documents).values(
+            kind="cover_letter", filename=letter_path.name, mime_type="text/plain",
+            storage_path=letter_path.relative_to(ROOT).as_posix(),
+            checksum=hashlib.sha256(body.encode("utf-8")).hexdigest(), sensitivity="personal",
+            extracted_text_ref=mapping_path.relative_to(ROOT).as_posix(),
+        )).inserted_primary_key[0]
+        application_id = conn.execute(insert(applications).values(
+            job_id=job_id, status="draft", cover_letter_document_id=document_id,
+            submission_mode="manual_review",
+        )).inserted_primary_key[0]
+        event = metadata.tables["application_events"]
+        conn.execute(insert(event).values(application_id=application_id, event_type="prepared_for_review",
+            occurred_at=datetime.now(timezone.utc), details_json={"cv_id": cv_id, "cover_letter_document_id": document_id}, source="daily_pipeline"))
+    audit_event(engine, "application_prepared", "application", application_id, "pending approval",
+                {"job_id": job_id, "cv_id": cv_id, "fact_count": len(letter_report["fact_ids"]), "verification_passed": True})
+    return {"status": "draft", "application_id": application_id, "job_id": job_id,
+            "cv_id": int(cv_id), "cover_letter_document_id": document_id,
+            "verification": letter_report}
 
 
 def edit_cv(cv_id: int, content: dict, engine=None) -> dict:

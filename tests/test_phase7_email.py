@@ -69,6 +69,8 @@ def test_cold_email_uses_confirmed_facts_and_blocks_duplicate_person_and_role():
     assert "Completed an AI/ML internship in 2025." in draft["body"]
     assert "If you’d prefer not to receive another message" in draft["body"]
     assert not gmail.sent
+    with engine.connect() as conn:
+        assert conn.execute(select(metadata.tables["audit_log"].c.action).where(metadata.tables["audit_log"].c.action == "cold_email_drafted")).first()
     with pytest.raises(EmailPolicyError, match="already been drafted"):
         create_cold_email_draft(engine, job_id, contact_id, gmail)
     with engine.begin() as conn:
@@ -76,6 +78,17 @@ def test_cold_email_uses_confirmed_facts_and_blocks_duplicate_person_and_role():
         other_contact = conn.execute(insert(metadata.tables["contacts"]).values(company_id=company_id, name="Another Recruiter", role="Talent", public_source_url="https://example.com/team", public_email="other@example.com", verification_status="confirmed")).inserted_primary_key[0]
     with pytest.raises(EmailPolicyError, match="company and role"):
         create_cold_email_draft(engine, job_id, other_contact, gmail)
+
+
+def test_approved_email_send_records_send_audit():
+    engine, gmail = database(), FakeGmail()
+    job_id, contact_id = seed_outreach(engine)
+    draft_id = create_cold_email_draft(engine, job_id, contact_id, gmail)
+    result = approve_and_send(engine, draft_id, gmail)
+    assert result["status"] == "sent"
+    with engine.connect() as conn:
+        actions = set(conn.execute(select(metadata.tables["audit_log"].c.action)).scalars())
+    assert {"cold_email_drafted", "email_send_approved", "email_sent"} <= actions
 
 
 def test_do_not_contact_blocks_draft_and_send():

@@ -5,7 +5,8 @@ import sys
 from pathlib import Path
 
 
-def supported_python(version_info=sys.version_info) -> bool:
+def supported_python(version_info=None) -> bool:
+    version_info = version_info or sys.version_info
     return (3, 11) <= tuple(version_info[:2]) < (3, 13)
 
 

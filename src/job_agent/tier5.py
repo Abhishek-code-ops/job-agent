@@ -165,7 +165,8 @@ def set_notification_preferences(preferences: dict, engine=None):
     return preferences
 
 
-AUTOMATIONS = ("fetch", "email_drafts", "inbox_processing", "followups", "analytics", "notifications", "auto_submit")
+AUTOMATIONS = ("fetch", "scoring", "tailoring", "application_preparation", "linkedin_drafts",
+               "email_drafts", "inbox_processing", "followups", "analytics", "notifications", "auto_submit")
 
 
 def automation_settings(engine=None):
@@ -192,6 +193,8 @@ def set_automation(name: str, enabled: bool, engine=None):
         if row: conn.execute(update(table).where(table.c.id == row).values(value_json=bool(enabled)))
         else: conn.execute(insert(table).values(key=key, scope="local", value_json=bool(enabled)))
     _audit(engine, "automation_setting_changed", "setting", name, details={"enabled": bool(enabled)})
+    _audit(engine, "automation_resumed" if enabled else "automation_paused", "automation", name,
+           outcome="enabled" if enabled else "paused", details={"source": "settings"})
     return bool(enabled)
 
 

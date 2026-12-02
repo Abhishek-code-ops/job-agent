@@ -82,10 +82,10 @@ def get_daily_assisted_count(site_key: str, database_url: str | None = None) -> 
         row = conn.execute(
             """
             SELECT COUNT(*) FROM audit_log
-            WHERE action = ? AND entity_type = ? AND entity_id = ?
+            WHERE action IN (?, ?) AND entity_type = ? AND entity_id = ?
               AND occurred_at >= ?
             """,
-            ("assisted_fill", "ats_site", site_key, f"{today_prefix} 00:00:00"),
+            ("assisted_fill", "form_filled", "ats_site", site_key, f"{today_prefix} 00:00:00"),
         ).fetchone()
         return int(row[0]) if row else 0
     finally:
@@ -97,7 +97,7 @@ def record_assisted_fill_event(
 ) -> None:
     db_path = _resolve_db_path(database_url)
     if not db_path.exists():
-        return
+        raise RuntimeError("Initialize the local database before Assisted Fill so the action can be audited")
     now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     conn = sqlite3.connect(db_path)
     try:
@@ -108,12 +108,13 @@ def record_assisted_fill_event(
             """,
             (
                 "assisted_fill",
-                "assisted_fill",
+                {"ready_for_review": "form_filled", "started": "form_fill_started",
+                 "blocked": "form_fill_blocked", "failed": "form_fill_failed"}.get(outcome, "form_fill_attempted"),
                 "ats_site",
                 site_key,
                 now_str,
                 outcome,
-                json.dumps({"url": url}),
+                json.dumps({"host": urlparse(url).hostname}),
             ),
         )
         conn.commit()
@@ -139,7 +140,7 @@ class AssistedFiller:
 
         result = FillResult(platform="assisted", url="", status="error")
         with sync_playwright() as p:
-            browser = p.chromium.connect_over_cdp(self.settings.cdp_url)
+            browser = p.chromium.connect_over_cdp(self.settings.cdp_url, timeout=10_000)
             if not browser.contexts or not browser.contexts[0].pages:
                 result.error = "No open Chrome tab found on CDP 127.0.0.1:9222"
                 return result
@@ -150,14 +151,17 @@ class AssistedFiller:
                 if pg.url.startswith(("http://", "https://"))
             ]
             page = pages[-1] if pages else browser.contexts[0].pages[-1]
+            page.set_default_timeout(10_000)
             url = page.url
             result.url = url
             site_key = normalize_site_key(url)
             result.platform = f"assisted:{site_key}"
+            record_assisted_fill_event(site_key, url, "started", database_url=database_url)
 
             if site_key == "linkedin" and not self.settings.linkedin_enabled:
                 result.status = "manual action required"
                 result.blocker_reason = "LinkedIn Assisted Fill is OFF by default in settings."
+                record_assisted_fill_event(site_key, url, "blocked", database_url=database_url)
                 return result
 
             cap = (
@@ -169,16 +173,19 @@ class AssistedFiller:
             if used >= cap:
                 result.status = "manual action required"
                 result.blocker_reason = f"Daily cap reached for {site_key} ({used}/{cap})."
+                record_assisted_fill_event(site_key, url, "blocked", database_url=database_url)
                 return result
 
             blocker = detect_blocker(page)
             if blocker:
                 result.status = "manual action required"
                 result.blocker_reason = blocker
+                record_assisted_fill_event(site_key, url, "blocked", database_url=database_url)
                 return result
 
             self._fill_human_paced(page, profile, tailored_resume_path, result)
             self._highlight_unanswered(page, result)
+            record_assisted_fill_event(site_key, url, "ready_for_review", database_url=database_url)
 
             if screenshot_dir is not None:
                 screenshot_dir.mkdir(parents=True, exist_ok=True)
@@ -189,7 +196,6 @@ class AssistedFiller:
 
             # NEVER click Submit, Apply, Send, or final Next.
             result.status = "ready_for_review"
-            record_assisted_fill_event(site_key, url, "ready_for_review", database_url=database_url)
             return result
 
     def read_confirmation_only(self) -> tuple[bool, str | None, str | None]:
@@ -197,7 +203,7 @@ class AssistedFiller:
         from playwright.sync_api import sync_playwright
 
         with sync_playwright() as p:
-            browser = p.chromium.connect_over_cdp(self.settings.cdp_url)
+            browser = p.chromium.connect_over_cdp(self.settings.cdp_url, timeout=10_000)
             if not browser.contexts or not browser.contexts[0].pages:
                 return False, None, None
             pages = [

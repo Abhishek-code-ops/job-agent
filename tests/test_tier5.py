@@ -128,12 +128,13 @@ def test_daily_runner_skips_individually_paused_workflows(engine, tmp_path, monk
     assert statuses["analytics"] == "skipped"
 
 
-def test_daily_dry_run_suppresses_network_and_gmail_actions(engine, tmp_path, monkeypatch):
+def test_daily_dry_run_fetches_public_sources_but_suppresses_gmail_actions(engine, tmp_path, monkeypatch):
     from job_agent import daily
     monkeypatch.setattr(daily, "ROOT", tmp_path)
     monkeypatch.setattr(daily, "initialize", lambda: engine)
     monkeypatch.setattr(daily.DailyRun, "count_open_jobs", staticmethod(lambda: 0))
-    monkeypatch.setattr(daily.DailyRun, "fetch", lambda _self: pytest.fail("dry run called source fetch"))
+    fetched = []
+    monkeypatch.setattr(daily.DailyRun, "fetch", lambda _self: (fetched.append(True) or {"sources_enabled": 1, "jobs_found": 0}))
     monkeypatch.setattr(daily.DailyRun, "draft_cold_emails", lambda _self: pytest.fail("dry run called Gmail draft API"))
     monkeypatch.setattr(daily.email_agent, "sync_inbox", lambda *_a, **_k: pytest.fail("dry run read Gmail"))
     monkeypatch.setattr(daily.email_agent, "create_due_followup_drafts", lambda *_a, **_k: pytest.fail("dry run created Gmail drafts"))
@@ -145,7 +146,8 @@ def test_daily_dry_run_suppresses_network_and_gmail_actions(engine, tmp_path, mo
     run = daily.DailyRun(dry_run=True)
     run.run()
     statuses = {row["step"]: row["status"] for row in run.results}
-    assert statuses["fetch"] == "skipped"
+    assert statuses["fetch"] == "completed"
+    assert fetched == [True]
     assert statuses["draft cold emails"] == "skipped"
     assert statuses["process inbox"] == "skipped"
     assert statuses["draft follow-ups"] == "skipped"

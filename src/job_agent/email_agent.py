@@ -32,6 +32,14 @@ class EmailPolicyError(ValueError):
     pass
 
 
+def _audit_email(engine, action, entity_type, entity_id=None, outcome="success", details=None):
+    audit = metadata.tables["audit_log"]
+    with engine.begin() as conn:
+        conn.execute(insert(audit).values(actor="local_user", action=action, entity_type=entity_type,
+            entity_id=str(entity_id) if entity_id is not None else None,
+            occurred_at=datetime.now(timezone.utc), outcome=outcome, details_redacted_json=details or {}))
+
+
 def normalize_email(address: str) -> str:
     return parseaddr(address or "")[1].strip().lower()
 
@@ -337,9 +345,11 @@ def create_cold_email_draft(engine, job_id: int, contact_id: int, gmail: GmailAP
         remote = gmail.create_draft(recipient, subject, body)
         with engine.begin() as conn:
             conn.execute(update(outbox).where(outbox.c.id == row_id).values(status="pending approval", gmail_draft_id=remote.get("id"), gmail_thread_id=(remote.get("message") or {}).get("threadId")))
+        _audit_email(engine, "cold_email_drafted", "email_outbox", row_id, "pending approval", {"job_id": job_id, "contact_id": contact_id, "word_count": words})
     except Exception:
         with engine.begin() as conn:
             conn.execute(update(outbox).where(outbox.c.id == row_id).values(status="draft failed", last_error="Gmail draft creation failed"))
+        _audit_email(engine, "cold_email_draft_failed", "email_outbox", row_id, "failed", {"job_id": job_id, "contact_id": contact_id})
         raise
     return row_id
 
@@ -369,7 +379,11 @@ def create_reply_draft(engine, inbox_row_id: int, gmail: GmailAPI, llm=None) -> 
     message_id_header = item.get("message_id_header") or ""
     references = " ".join(x for x in (item.get("references_header") or "", message_id_header) if x).strip()
     reply_headers = {"In-Reply-To": message_id_header, "References": references}
-    remote = gmail.create_draft(item["sender"], subject, body, thread_id=item["provider_thread_id"] if message_id_header else None, reply_headers=reply_headers if message_id_header else None)
+    try:
+        remote = gmail.create_draft(item["sender"], subject, body, thread_id=item["provider_thread_id"] if message_id_header else None, reply_headers=reply_headers if message_id_header else None)
+    except Exception as exc:
+        _audit_email(engine, "gmail_reply_draft_failed", "email_inbox", inbox_row_id, "failed", {"error_type": type(exc).__name__})
+        raise
     with engine.begin() as conn:
         row_id = conn.execute(insert(outbox).values(message_kind="reply", recipient_email=item["sender"], company_key=None, role_key=None,
             company_role_key=None, dedupe_key=dedupe, subject=subject, body=body, status="pending approval", gmail_draft_id=remote.get("id"),
@@ -402,15 +416,18 @@ def approve_and_send(engine, outbox_id: int, gmail: GmailAPI, *, daily_cap=20, n
         if not item["gmail_draft_id"]:
             raise EmailPolicyError("Gmail draft id is missing; refusing to send")
         conn.execute(update(outbox).where(outbox.c.id == outbox_id, outbox.c.status == "pending approval").values(status="approved", approved_at=now or datetime.now(timezone.utc)))
+    _audit_email(engine, "email_send_approved", "email_outbox", outbox_id, "approved", {"message_kind": item["message_kind"]})
     try:
         sent = gmail.send_draft(item["gmail_draft_id"])
     except Exception as exc:
         with engine.begin() as conn:
             conn.execute(update(outbox).where(outbox.c.id == outbox_id).values(last_error=f"Gmail send failed: {type(exc).__name__}"))
+        _audit_email(engine, "email_send_failed", "email_outbox", outbox_id, "failed", {"error_type": type(exc).__name__})
         raise
     sent_time = now or datetime.now(timezone.utc)
     with engine.begin() as conn:
         conn.execute(update(outbox).where(outbox.c.id == outbox_id).values(status="sent", sent_at=sent_time, gmail_message_id=sent.get("id"), gmail_thread_id=sent.get("threadId"), last_error=None))
+    _audit_email(engine, "email_sent", "email_outbox", outbox_id, "sent", {"message_kind": item["message_kind"]})
     return {"id": outbox_id, "status": "sent", "message_id": sent.get("id")}
 
 
@@ -432,6 +449,7 @@ def add_do_not_contact(engine, address: str, reason: str, evidence: str | None =
             if draft_id:
                 try: gmail.delete_draft(draft_id)
                 except Exception: pass
+    _audit_email(engine, "do_not_contact_added", "do_not_contact", None, reason, {"pending_drafts_cancelled": len(pending)})
 
 
 def _mark_bounce(engine, sender, subject, body, gmail: GmailAPI | None = None):
@@ -446,6 +464,7 @@ def _mark_bounce(engine, sender, subject, body, gmail: GmailAPI | None = None):
         add_do_not_contact(engine, address, "bounce", f"Bounce notice from {sender}: {subject}", gmail)
         with engine.begin() as conn:
             conn.execute(update(outbox).where(outbox.c.recipient_email == address, outbox.c.sent_at.is_not(None)).values(status="bounced", bounced_at=datetime.now(timezone.utc), follow_up_due_at=None))
+        _audit_email(engine, "email_bounced", "email_outbox", None, "bounced", {"sender": normalize_email(sender)})
     return len(matches)
 
 
@@ -470,15 +489,23 @@ def _reconcile_reply(engine, message, gmail: GmailAPI):
             if draft_id:
                 try: gmail.delete_draft(draft_id)
                 except Exception: pass
+        _audit_email(engine, "email_reply_received", "email_outbox", None, "replied", {"pending_followups_cancelled": len(followups), "opt_out": optout})
 
 
-def sync_inbox(engine=None, gmail: GmailAPI | None = None, llm=None, query="in:inbox newer_than:7d", limit=100) -> dict:
+def sync_inbox(engine=None, gmail: GmailAPI | None = None, llm=None, query="in:inbox newer_than:7d", limit=100, continue_check=None) -> dict:
     engine = engine or make_engine()
     gmail = gmail or GmailAPI()
     inbox = metadata.tables["email_inbox"]
     backfilled = enrich_stored_inbox(engine)
     created, duplicates, classified, matched, errors = 0, 0, 0, 0, []
+    if continue_check is not None and not continue_check():
+        _audit_email(engine, "inbox_processing_paused", "email_inbox", None, "paused", {})
+        return {"new_messages": 0, "duplicates_skipped": 0, "classified": 0, "application_matches": 0,
+                "previously_stored_enriched": backfilled, "errors": [], "status": "paused"}
     for ref in gmail.list_messages(query, limit):
+        if continue_check is not None and not continue_check():
+            _audit_email(engine, "inbox_processing_paused", "email_inbox", None, "paused", {"created": created})
+            break
         message_id = ref.get("id")
         if not message_id:
             continue
@@ -519,13 +546,16 @@ def sync_inbox(engine=None, gmail: GmailAPI | None = None, llm=None, query="in:i
     return {"new_messages": created, "duplicates_skipped": duplicates, "classified": classified, "application_matches": matched, "previously_stored_enriched": backfilled, "errors": errors}
 
 
-def create_due_followup_drafts(engine=None, gmail: GmailAPI | None = None, *, now=None) -> dict:
+def create_due_followup_drafts(engine=None, gmail: GmailAPI | None = None, *, now=None, continue_check=None) -> dict:
     engine = engine or make_engine(); gmail = gmail or GmailAPI(); now = now or datetime.now(timezone.utc)
     outbox, dnc = metadata.tables["email_outbox"], metadata.tables["do_not_contact"]
     with engine.connect() as conn:
         rows = conn.execute(select(outbox).where(outbox.c.message_kind == "cold", outbox.c.status == "sent", outbox.c.sent_at <= now - timedelta(days=5), outbox.c.replied_at.is_(None), outbox.c.bounced_at.is_(None))).mappings().all()
     drafted = []
     for item in rows:
+        if continue_check is not None and not continue_check():
+            _audit_email(engine, "followup_processing_paused", "email_outbox", None, "paused", {"drafted": len(drafted)})
+            break
         address = normalize_email(item["recipient_email"])
         dedupe = f"followup:{item['id']}"
         with engine.connect() as conn:
@@ -535,10 +565,15 @@ def create_due_followup_drafts(engine=None, gmail: GmailAPI | None = None, *, no
         body = (f"Hi {item['recipient_name'].split()[0] if item['recipient_name'] else 'there'},\n\nI’m following up once on my earlier message about the {item['role_key']} role. "
                 "If you’d prefer no further messages, let me know and I’ll respect that.\n\nBest,\n" + name)
         subject = item["subject"] if item["subject"].lower().startswith("re:") else f"Re: {item['subject']}"
-        remote = gmail.create_draft(address, subject, body)
+        try:
+            remote = gmail.create_draft(address, subject, body)
+        except Exception as exc:
+            _audit_email(engine, "followup_draft_failed", "email_outbox", item["id"], "failed", {"error_type": type(exc).__name__})
+            continue
         with engine.begin() as conn:
             new_id = conn.execute(insert(outbox).values(message_kind="followup", job_id=item["job_id"], contact_id=item["contact_id"], recipient_email=address, recipient_name=item["recipient_name"], company_key=item["company_key"], role_key=item["role_key"], company_role_key=None, dedupe_key=dedupe, subject=subject, body=body, status="pending approval", gmail_draft_id=remote.get("id"), gmail_thread_id=item["gmail_thread_id"], parent_email_id=item["id"], source_contact_url=item["source_contact_url"], word_count=_word_count(body), provenance_json={"parent_email_id": item["id"], "policy": "single follow-up after five days without reply"})).inserted_primary_key[0]
         drafted.append(new_id)
+        _audit_email(engine, "followup_email_drafted", "email_outbox", new_id, "pending approval", {"parent_email_id": item["id"]})
     return {"followups_drafted": len(drafted), "ids": drafted}
 
 

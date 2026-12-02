@@ -171,19 +171,25 @@ class PlatformFiller:
         approved: bool = False,
         headless: bool = True,
         timeout_ms: int = 25000,
+        engine=None,
     ) -> FillResult:
         from playwright.sync_api import sync_playwright
+        from ..db import make_engine
+        from ..tier2 import _audit
 
+        audit_engine = engine or make_engine()
         screenshot_dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         shot_path = screenshot_dir / f"{self.platform_name}_{stamp}.png"
 
         result = FillResult(platform=self.platform_name, url=url, status="error")
+        _audit(audit_engine, "form_fill_started", "ats_application", None, details={"platform": self.platform_name})
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=headless)
             context = browser.new_context()
             page = context.new_page()
             page.set_default_timeout(timeout_ms)
+            page.set_default_navigation_timeout(timeout_ms)
             try:
                 page.goto(url, wait_until="domcontentloaded")
                 page.wait_for_timeout(1500)
@@ -195,9 +201,11 @@ class PlatformFiller:
                     result.status = "manual action required"
                     result.blocker_reason = blocker
                     result.screenshot_path = str(shot_path)
+                    _audit(audit_engine, "form_fill_blocked", "ats_application", None, outcome="manual_action_required", details={"platform": self.platform_name, "blocker": type(blocker).__name__})
                     return result
 
                 self.fill_platform_form(page, profile, result)
+                _audit(audit_engine, "form_filled", "ats_application", None, outcome="ready_for_review", details={"platform": self.platform_name, "field_count": len(result.filled_fields)})
 
                 page.screenshot(path=str(shot_path), full_page=True)
                 result.screenshot_path = str(shot_path)
@@ -206,6 +214,7 @@ class PlatformFiller:
                     result.status = "ready_for_review"
                     return result
 
+                _audit(audit_engine, "application_submission_started", "ats_application", None, outcome="approved", details={"platform": self.platform_name})
                 self.submit_form(page)
                 page.wait_for_timeout(2000)
 
@@ -222,6 +231,7 @@ class PlatformFiller:
                     result.confirmation_id = conf_id
                 else:
                     result.status = "unconfirmed"
+                _audit(audit_engine, "application_submitted", "ats_application", None, outcome=result.status, details={"platform": self.platform_name, "confirmation_detected": confirmed})
                 return result
             except Exception as exc:
                 result.status = "error"
@@ -231,6 +241,7 @@ class PlatformFiller:
                     result.screenshot_path = str(shot_path)
                 except Exception:
                     pass
+                _audit(audit_engine, "form_fill_failed", "ats_application", None, outcome="failed", details={"platform": self.platform_name, "error_type": type(exc).__name__})
                 return result
             finally:
                 browser.close()
