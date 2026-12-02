@@ -16,7 +16,20 @@ from .db import metadata
 from .sources import fetch_aggregator, inspect_website, save_aggregator_run
 from . import custom_cv, tier2, tier5
 
-SUPPORTED_AGGREGATORS = {"jobicy": "Jobicy", "arbeitnow": "Arbeitnow", "hackernews who is hiring": "HackerNews", "adzuna": "Adzuna", "jooble": "Jooble", "the muse": "TheMuse"}
+SUPPORTED_AGGREGATORS = {
+    "jobicy": "Jobicy",
+    "arbeitnow": "Arbeitnow",
+    "hacker news who is hiring": "HackerNews",
+    "adzuna": "Adzuna",
+    "jooble": "Jooble",
+    "the muse": "TheMuse",
+    "remote ok": "RemoteOK",
+    "remoteok.com": "RemoteOK",
+    "we work remotely": "WeWorkRemotely",
+    "weworkremotely.com": "WeWorkRemotely",
+    "remotive.com": "Remotive",
+    "himalayas.app": "Himalayas",
+}
 
 
 class DailyRun:
@@ -115,6 +128,7 @@ class DailyRun:
                         "enabled": inspection["enabled"],
                         "errors": errors,
                     }
+                result.setdefault("status", "ok")
                 outcomes.append({"source": name, **result})
                 if result.get("status") == "failed":
                     self._audit(engine, "source_fetch_failed", "source", row["id"], "failed", {"error_count": len(result.get("errors", []))})
@@ -206,8 +220,7 @@ class DailyRun:
         with engine.connect() as conn:
             return conn.execute(select(jobs.c.id).where(jobs.c.status == "open")).all().__len__()
 
-    @staticmethod
-    def draft_cold_emails():
+    def draft_cold_emails(self):
         engine = initialize()
         jobs, contacts, companies = (metadata.tables[name] for name in ("jobs", "contacts", "companies"))
         with engine.connect() as conn:
