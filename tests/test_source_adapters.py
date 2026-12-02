@@ -334,3 +334,21 @@ def test_save_aggregator_run_persists_post_date_location_and_salary():
     assert row["salary_min"] == 190000
     assert row["salary_max"] == 230000
     engine.dispose()
+
+
+def test_fetch_source_cli_reports_unsupported_cleanly(monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    from job_agent import cli
+
+    def _raise(*args, **kwargs):
+        raise ValueError("The Muse public jobs API closed in November 2026")
+
+    monkeypatch.setattr(cli, "fetch_aggregator", _raise)
+    code = cli.fetch_source(SimpleNamespace(name="TheMuse", country="", category=""))
+
+    captured = capsys.readouterr()
+    assert code == 2
+    assert "Source not fetched" in captured.out
+    assert "closed in November 2026" in captured.out
+    assert "Traceback" not in captured.out

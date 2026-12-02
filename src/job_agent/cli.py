@@ -234,7 +234,11 @@ def fetch_source(args):
         "Himalayas": os.getenv("HIMALAYAS_API_KEY", ""),
     }
     key = keys.get(args.name, "")
-    jobs = fetch_aggregator(args.name, country=args.country, category=args.category, app_id=os.getenv("ADZUNA_APP_ID", ""), api_key=key)
+    try:
+        jobs = fetch_aggregator(args.name, country=args.country, category=args.category, app_id=os.getenv("ADZUNA_APP_ID", ""), api_key=key)
+    except (ValueError, RuntimeError) as exc:
+        print(f"Source not fetched: {exc}")
+        return 2
     result = save_aggregator_run(initialize(), args.name, jobs)
     print(json.dumps({**result, "sample_titles": [j.get("title") for j in jobs[:5]]}, indent=2, ensure_ascii=False))
     return 0

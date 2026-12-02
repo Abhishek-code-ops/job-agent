@@ -4,12 +4,13 @@
 
 | Check | Result |
 |---|---|
-| Full suite after source adapters | **118 passed, 1 skipped in 9.63s** |
-| Adapter plus existing source tests | **25 passed in 0.44s** |
+| Full suite after source adapters | **119 passed, 1 skipped in 9.95s** |
+| Adapter plus existing source tests | **26 passed in 0.41s** |
 | Live Remote OK / We Work Remotely / Remotive / Himalayas | 100 / 100 / 16 / 20 jobs from official endpoints |
 | Himalayas India/software search | 20 jobs |
-| The Muse | HTTP 404; public jobs API closed November 2026; disabled |
-| Adzuna / Jooble | Existing API code; free key absent; not live-tested |
+| Live CLI run into a temporary SQLite database | All four enabled sources exited 0; **236 jobs** persisted with URL, post date and location; repeat run added 0 rows (100 duplicates) |
+| The Muse | HTTP 404; public jobs API closed November 2026; disabled; CLI exits 2 with a one-line message |
+| Adzuna / Jooble | Existing API code; free key absent; CLI exits 2 with a one-line message |
 
 The 1 skip is the existing private-resume fixture. Source fixtures are real public responses reduced to two records; tests replace the HTTP layer and make no network calls. No database, inbox, OAuth token or personal data was touched.
 

@@ -576,15 +576,25 @@ Phases 1–6 are complete per the user's current project status. Codex owns the 
 | Adzuna / Jooble | existing API code | not run | — | Free key required; no key present in this checkout |
 
 ### Verification (run just now)
-- `pytest tests/test_source_adapters.py tests/test_sources.py -q --timeout=60`: **25 passed in 0.44s** (exit 0).
-- Full suite `pytest -q --timeout=60`: **118 passed, 1 skipped in 9.63s** (exit 0). The skip is the existing private-resume-fixture test.
+- `pytest tests/test_source_adapters.py tests/test_sources.py -q --timeout=60`: **26 passed in 0.41s** (exit 0).
+- Full suite `pytest -q --timeout=60`: **119 passed, 1 skipped in 9.95s** (exit 0). The skip is the existing private-resume-fixture test.
 - `python -m compileall -q run.py src tests`: exit 0.
 - `python run.py --help` and `python run.py fetch-source --help`: exit 0; new choices listed.
 - `git diff --check`: exit 0 (LF→CRLF warnings only).
-- Live adapter run printed the counts and samples in the table above; no database write, login, application, email or personal data access.
+
+### Live CLI run (temporary SQLite database, 2026-12-02)
+- Set `DATABASE_URL` to a fresh file under `%TEMP%`; the real `data/` database was not opened.
+- `python run.py fetch-source RemoteOK --country= --category=` → exit 0, **100 jobs**, 0 duplicates.
+- `python run.py fetch-source WeWorkRemotely --country= --category=` → exit 0, **100 jobs**, 0 duplicates.
+- `python run.py fetch-source Remotive --country= --category=` → exit 0, **16 jobs**, 0 duplicates.
+- `python run.py fetch-source Himalayas --country in --category software` → exit 0, **20 jobs**, 0 duplicates.
+- Database check: **236 total jobs**, all with a canonical URL, `posted_at`, and `location_json`; source rows were `healthy` and enabled.
+- Repeat `RemoteOK` run: **100 duplicates**, total stayed at 236 (idempotent).
+- `TheMuse`, `Adzuna`, and `Jooble` without keys now exit 2 with one-line messages instead of a traceback.
+- No login, application, email, OAuth token, inbox read, or personal data access.
 
 ### Remaining
-- Run `python run.py fetch-source <name>` to persist the live counts in the local database; `SOURCE_REGISTRY.md` is a snapshot because this branch did not touch `data/`.
+- Run `python run.py fetch-source <name>` against the real local database to persist the counts there; this verification used a temporary database.
 - Country filters are conservative: unknown locations and worldwide/remote wording are kept, and two-letter codes are expanded (for example `in` → India). Category filters match the source's own title/tags/category fields.
 - The Muse remains disabled until an official feed returns. Adzuna and Jooble remain untested until free keys are supplied.
 - No adapter logs in, submits an application, or bypasses a CAPTCHA/rate limit.
