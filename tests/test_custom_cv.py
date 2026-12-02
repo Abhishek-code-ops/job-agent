@@ -212,3 +212,36 @@ def test_ollama_refuses_remote_personal_data():
         pass
     else:
         raise AssertionError("CV ranking must reject nonlocal model clients")
+
+
+
+def test_synonym_rewrite_reverts_to_verbatim_confirmed_fact(tmp_path, monkeypatch):
+    class SynonymOllama(LocalFakeOllama):
+        def generate(self, prompt, **kwargs):
+            if "SELECTED FACTS:" in prompt:
+                selected = json.loads(prompt.split("SELECTED FACTS:\n", 1)[1])
+                rewrites = []
+                for item in selected:
+                    txt = item["source_text"].replace("Built", "Developed")
+                    rewrites.append({"fact_id": item["fact_id"], "text": txt})
+                return {"response": json.dumps({"rewrites": rewrites})}
+            return super().generate(prompt, **kwargs)
+
+    engine = _engine()
+    _seed_confirmed_facts(engine)
+    custom_cv.seed_role_families(engine)
+    monkeypatch.setattr(custom_cv, "ROOT", tmp_path)
+    llm = SynonymOllama()
+    families = metadata.tables["role_families"]
+    with engine.connect() as conn:
+        family_id = conn.execute(select(families.c.id).where(families.c.name == "Python Backend (FastAPI) Developer")).scalar_one()
+    base = custom_cv.generate_base_cv(family_id, engine, llm)
+    custom_cv.approve_cv(base["id"], engine)
+    companies, jobs = metadata.tables["companies"], metadata.tables["jobs"]
+    with engine.begin() as conn:
+        company_id = conn.execute(insert(companies).values(name="Example Co")).inserted_primary_key[0]
+        job_id = conn.execute(insert(jobs).values(company_id=company_id, title="Python Backend Developer", description="Python FastAPI SQL", status="open")).inserted_primary_key[0]
+
+    tailored = custom_cv.generate_job_cv(job_id, threshold=65, engine=engine, llm=llm)
+    assert tailored["status"] == "pending approval"
+    assert tailored["verification"]["passed"]

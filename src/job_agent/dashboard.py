@@ -67,7 +67,11 @@ async def local_security_boundary(request: Request, call_next):
 @app.get("/healthz")
 def healthz():
     from .db import make_engine
-    report = tier6.health_report(make_engine(config.database_url), audit=False)
+    engine = make_engine(config.database_url)
+    try:
+        report = tier6.health_report(engine, audit=False)
+    finally:
+        engine.dispose()
     if report["status"] != "healthy":
         raise HTTPException(status_code=503, detail=report)
     return report
@@ -932,7 +936,10 @@ def page_applications(status: str = Query(""), tab: str = Query("tracker"), stat
         trs = "".join(
             f"<tr><td>#{r['id']}</td><td>{_esc(r['title'] or '-')}</td><td><span class='badge'>{_esc(r['status'])}</span></td>"
             f"<td>{_esc(r['submission_mode'] or '-')}</td><td>{_esc(r['applied_at'] or '-')}</td><td>{_esc(r['external_reference'] or '-')}</td>"
-            f"<td><form method='post' action='/applications/{r['id']}/mark-submitted'><button type='submit' class='secondary'>Mark submitted</button></form></td></tr>"
+            f"<td style='display:flex; gap:6px; flex-wrap:wrap;'>"
+            f"<form method='post' action='/applications/{r['id']}/open-and-fill' style='display:inline;'><button type='submit'>Open &amp; Fill</button></form>"
+            f"<form method='post' action='/applications/{r['id']}/mark-submitted' style='display:inline;'><button type='submit' class='secondary'>Mark submitted</button></form>"
+            f"</td></tr>"
             for r in rows
         )
         tracker_table = f"<div class='card'><table><tr><th>ID</th><th>Job</th><th>Status</th><th>Mode</th><th>Applied At</th><th>Ref</th><th>Action</th></tr>{trs}</table></div>"
@@ -979,10 +986,18 @@ def page_applications(status: str = Query(""), tab: str = Query("tracker"), stat
     {fill_notice}
     <div class="card">
       <h3>Assisted Fill (Local Chrome CDP 127.0.0.1:9333)</h3>
-      <p class="muted">1. Launch <code>scripts/launch_assisted_chrome.bat</code> and log in manually. 2. Open the job form tab. 3. Click Fill this form. Never clicks Submit.</p>
-      <form method="post" action="/applications/assisted-fill" style="display:flex; gap:10px; align-items:center;">
-        <button type="submit">Fill this form</button>
-      </form>
+      <p class="muted">1. Approve your verified tailored CVs so PDFs are exported. 2. Click <strong>Open &amp; Fill Next Application</strong> to launch Assisted Chrome, open the job URL, fill your verified profile, and attach your tailored CV PDF (stops before Submit so you review &amp; click Submit).</p>
+      <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
+        <form method="post" action="/cvs/approve-all-verified" style="display:inline;">
+          <button type="submit" class="secondary">Approve All Verified CVs &amp; Export PDFs</button>
+        </form>
+        <form method="post" action="/applications/open-next-fill" style="display:inline;">
+          <button type="submit">Open &amp; Fill Next Application</button>
+        </form>
+        <form method="post" action="/applications/assisted-fill" style="display:inline;">
+          <button type="submit" class="secondary">Fill Currently Open Chrome Tab</button>
+        </form>
+      </div>
     </div>
     """
 
@@ -1021,6 +1036,99 @@ def applications_assisted_fill_route():
         return RedirectResponse(f"/applications?tab=assisted&err={_esc(str(exc))}", status_code=303)
 
 
+@app.post("/cvs/approve-all-verified")
+def approve_all_verified_cvs_route():
+    from urllib.parse import quote_plus
+    from .db import make_engine
+    from . import custom_cv
+
+    engine = make_engine(config.database_url)
+    approved_count = 0
+    try:
+        conn = _get_conn()
+        try:
+            rows = conn.execute(
+                "SELECT id FROM cvs WHERE job_id IS NOT NULL AND approval_status != 'approved' ORDER BY id ASC"
+            ).fetchall()
+        finally:
+            conn.close()
+        for r in rows:
+            try:
+                custom_cv.approve_cv(int(r["id"]), engine)
+                approved_count += 1
+            except Exception:
+                continue
+    finally:
+        engine.dispose()
+    return RedirectResponse(
+        f"/applications?tab=assisted&fill_msg={quote_plus(f'Approved and exported DOCX/PDF for {approved_count} verified tailored CV(s).')}",
+        status_code=303,
+    )
+
+
+@app.post("/applications/open-next-fill")
+def applications_open_next_fill_route():
+    conn = _get_conn()
+    try:
+        row = conn.execute(
+            "SELECT id FROM applications WHERE status IN ('draft', 'ready') ORDER BY id ASC LIMIT 1"
+        ).fetchone()
+    finally:
+        conn.close()
+    if not row:
+        return RedirectResponse("/applications?tab=assisted&fill_msg=No+draft+or+ready+applications+left+to+fill.", status_code=303)
+    return applications_open_and_fill_route(int(row["id"]))
+
+
+@app.post("/applications/{app_id}/open-and-fill")
+def applications_open_and_fill_route(app_id: int):
+    from .ats.assisted import AssistedFiller, load_assisted_settings
+    from .ats.profile import load_verified_profile
+
+    conn = _get_conn()
+    try:
+        row = conn.execute(
+            """
+            SELECT a.id, j.canonical_url, j.apply_url, c.structured_content_json
+            FROM applications a
+            JOIN jobs j ON a.job_id = j.id
+            LEFT JOIN cvs c ON a.cv_id = c.id
+            WHERE a.id = ?
+            """,
+            (app_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+    if not row:
+        raise HTTPException(status_code=404, detail="Application not found")
+    target_url = row["apply_url"] or row["canonical_url"]
+    if not target_url:
+        return RedirectResponse("/applications?tab=assisted&fill_msg=No+application+URL+found+for+this+job", status_code=303)
+
+    resume_path = None
+    try:
+        sc = json.loads(row["structured_content_json"] or "{}")
+        pdf_path = (sc.get("exports") or {}).get("pdf_path")
+        if pdf_path and Path(pdf_path).exists():
+            resume_path = Path(pdf_path)
+    except Exception:
+        pass
+
+    try:
+        profile = load_verified_profile(config.database_url)
+        filler = AssistedFiller(load_assisted_settings(config.database_url))
+        res = filler.open_and_fill_url(
+            target_url,
+            profile,
+            tailored_resume_path=resume_path,
+            database_url=config.database_url,
+        )
+        msg = res.error or res.blocker_reason or f"Opened {target_url} and filled {len(res.filled_fields)} field(s). Review in Chrome and click Submit manually."
+        return RedirectResponse(f"/applications?tab=assisted&fill_msg={_esc(msg)}", status_code=303)
+    except Exception as exc:
+        return RedirectResponse(f"/applications?tab=assisted&fill_msg={_esc(str(exc))}", status_code=303)
+
+
 @app.post("/applications/{app_id}/mark-submitted")
 def applications_mark_submitted_route(app_id: int):
     now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
@@ -1051,7 +1159,24 @@ def _decode_json_scalar(raw: Any) -> str:
 
 
 @app.get("/profile", response_class=HTMLResponse)
-def page_profile():
+def page_profile(portal_cat: str = "all", setup_msg: str = ""):
+    from .db import make_engine
+    from . import portal_registry
+
+    engine = make_engine(config.database_url)
+    try:
+        portal_rows: list[dict[str, Any]] = []
+        portal_err = None
+        try:
+            portal_rows = portal_registry.list_portal_profiles(engine=engine)
+            if not portal_rows:
+                portal_registry.seed_portal_profiles(engine=engine)
+                portal_rows = portal_registry.list_portal_profiles(engine=engine)
+        except Exception as exc:
+            portal_err = str(exc)
+    finally:
+        engine.dispose()
+
     conn = _get_conn()
     try:
         fields = conn.execute("SELECT id, field_key, value_json, verification_state FROM profile_fields ORDER BY id ASC").fetchall()
@@ -1073,6 +1198,92 @@ def page_profile():
     else:
         fields_html = '<div class="empty">No profile fields imported yet.</div>'
 
+    cat_labels = {
+        "all": "All Sites",
+        "india_portal": "India Portals",
+        "ai_ml_board": "AI/ML Boards",
+        "company_careers": "Company Careers",
+        "global_board": "Global Boards",
+    }
+    selected_cat = portal_cat if portal_cat in cat_labels else "all"
+    filtered_portals = [
+        p for p in portal_rows
+        if selected_cat == "all" or p.get("category") == selected_cat
+    ]
+    connected_cnt = sum(1 for p in portal_rows if p.get("connection_state") == "connected")
+    opened_cnt = sum(1 for p in portal_rows if p.get("connection_state") == "setup_opened")
+    disconnected_cnt = sum(1 for p in portal_rows if p.get("connection_state") == "disconnected")
+
+    cat_links = " ".join(
+        f"<a href='/profile?portal_cat={key}#job-site-profiles' class='btn {'secondary' if key != selected_cat else ''}' style='padding:4px 10px; font-size:13px;'>{_esc(label)}</a>"
+        for key, label in cat_labels.items()
+    )
+    if portal_err:
+        portals_html = f"<div class='card' id='job-site-profiles'><h3>Job-Site Profiles</h3><div class='empty'>Portal registry unavailable: {_esc(portal_err)}</div></div>"
+    elif filtered_portals:
+        p_rows = []
+        for p in filtered_portals:
+            st = str(p.get("connection_state") or "disconnected")
+            badge_cls = "ok" if st == "connected" else ("warn" if st == "setup_opened" else "")
+            fill_badge = "<span class='badge ok'>Assisted Fill</span>" if p.get("supports_assisted_fill") else "<span class='badge'>Manual Setup</span>"
+            setup_url = p.get("profile_setup_url") or p.get("portal_url") or "#"
+            site_key = str(p.get("site_key") or "")
+            if st == "connected":
+                actions_html = (
+                    f"<form method='post' action='/portal-profiles/{_esc(site_key)}/disconnect' style='display:inline;'>"
+                    f"<input type='hidden' name='portal_cat' value='{_esc(selected_cat)}'>"
+                    f"<button type='submit' class='secondary'>Disconnect</button></form>"
+                )
+            else:
+                actions_html = (
+                    f"<form method='post' action='/portal-profiles/{_esc(site_key)}/launch-setup' style='display:inline;'>"
+                    f"<input type='hidden' name='portal_cat' value='{_esc(selected_cat)}'>"
+                    f"<button type='submit'>Launch Browser Setup</button></form> "
+                    f"<form method='post' action='/portal-profiles/{_esc(site_key)}/connect' style='display:inline;'>"
+                    f"<input type='hidden' name='portal_cat' value='{_esc(selected_cat)}'>"
+                    f"<input type='hidden' name='state' value='connected'>"
+                    f"<button type='submit' class='secondary'>Connect</button></form>"
+                )
+                if st == "setup_opened":
+                    actions_html += (
+                        f" <form method='post' action='/portal-profiles/{_esc(site_key)}/disconnect' style='display:inline;'>"
+                        f"<input type='hidden' name='portal_cat' value='{_esc(selected_cat)}'>"
+                        f"<button type='submit' class='secondary'>Disconnect</button></form>"
+                    )
+            p_rows.append(
+                f"<tr><td><strong>{_esc(p.get('display_name'))}</strong><div class='muted' style='font-size:12px;'>{_esc(p.get('notes') or '')}</div></td>"
+                f"<td><span class='badge'>{_esc(p.get('category'))}</span> <span class='badge'>Tier {_esc(p.get('tier'))}</span></td>"
+                f"<td>{fill_badge}</td>"
+                f"<td><span class='badge {badge_cls}'>{_esc(st)}</span></td>"
+                f"<td><a href='{_esc(setup_url)}' target='_blank' rel='noopener'>Open Setup</a></td>"
+                f"<td>{actions_html}</td></tr>"
+            )
+        setup_banner = f"<div class='card' style='border-left:4px solid #2e7d32;'><strong>Browser Setup:</strong> {_esc(setup_msg)}</div>" if setup_msg else ""
+        portals_html = (
+            setup_banner
+            + "<div class='card' id='job-site-profiles'>"
+            "<h3>Job-Site Profiles (Connect / Disconnect)</h3>"
+            "<p class='muted'>Links your uploaded resume &amp; confirmed profile details to supported portals without storing passwords, cookies, or tokens. Log in directly in your visible browser when opening setup.</p>"
+            f"<div style='display:flex; gap:12px; flex-wrap:wrap; align-items:center; margin-bottom:10px;'>"
+            f"<span class='badge ok'>Connected: {connected_cnt}</span>"
+            f"<span class='badge warn'>Setup Opened: {opened_cnt}</span>"
+            f"<span class='badge'>Disconnected: {disconnected_cnt}</span>"
+            f"<form method='post' action='/portal-profiles/auto-setup-next' style='display:inline; margin-left:auto;'>"
+            f"<input type='hidden' name='portal_cat' value='{_esc(selected_cat)}'>"
+            f"<button type='submit'>Auto-Setup Next Unconnected Portal</button></form>"
+            f"</div>"
+            f"<div style='display:flex; gap:8px; flex-wrap:wrap; margin-bottom:12px;'>{cat_links}</div>"
+            "<table><tr><th>Portal</th><th>Category / Tier</th><th>Fill Mode</th><th>Status</th><th>Setup Page</th><th>Action</th></tr>"
+            + "".join(p_rows)
+            + "</table></div>"
+        )
+    else:
+        portals_html = (
+            f"<div class='card' id='job-site-profiles'><h3>Job-Site Profiles (Connect / Disconnect)</h3>"
+            f"<div style='display:flex; gap:8px; flex-wrap:wrap; margin-bottom:12px;'>{cat_links}</div>"
+            f"<div class='empty'>No portals in this category.</div></div>"
+        )
+
     if facts:
         s_rows = "".join(
             f"<tr><td>{_esc(f['category'])}</td><td>{_esc(f['statement'])}</td><td><span class='badge'>{_esc(f['verification_state'])}</span></td></tr>"
@@ -1082,7 +1293,133 @@ def page_profile():
     else:
         facts_html = '<div class="empty">No skills/facts in fact_bank yet.</div>'
 
-    return _layout("Profile", "profile", f"<h2>Profile</h2>{fields_html}{facts_html}")
+    return _layout("Profile", "profile", f"<h2>Profile</h2>{fields_html}{portals_html}{facts_html}")
+
+
+@app.post("/portal-profiles/auto-setup-next")
+def auto_setup_next_portal_route(portal_cat: str = Form("all")):
+    from urllib.parse import quote_plus
+    from .db import make_engine
+    from . import portal_registry
+
+    engine = make_engine(config.database_url)
+    try:
+        rows = portal_registry.list_portal_profiles(
+            engine=engine,
+            category=None if portal_cat == "all" else portal_cat,
+            connection_state="disconnected",
+        )
+    finally:
+        engine.dispose()
+
+    candidates = [r for r in rows if r.get("supports_assisted_fill")] or rows
+    if not candidates:
+        return RedirectResponse(
+            f"/profile?portal_cat={portal_cat}&setup_msg={quote_plus('All portals in this category are already opened or connected.')}#job-site-profiles",
+            status_code=303,
+        )
+    candidates.sort(key=lambda r: (str(r.get("tier") or "Z"), str(r.get("display_name") or "")))
+    return launch_portal_profile_setup_route(str(candidates[0]["site_key"]), portal_cat=portal_cat)
+
+
+@app.post("/portal-profiles/{site_key}/launch-setup")
+def launch_portal_profile_setup_route(
+    site_key: str,
+    portal_cat: str = Form("all"),
+):
+    from urllib.parse import quote_plus
+    from .ats.assisted import AssistedFiller, load_assisted_settings
+    from .ats.profile import load_verified_profile
+    from .db import make_engine
+    from . import portal_registry
+
+    engine = make_engine(config.database_url)
+    try:
+        portal = portal_registry.connect_portal_profile(site_key, engine=engine, state="setup_opened")
+    except portal_registry.PortalRegistryError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    finally:
+        engine.dispose()
+
+    setup_url = portal.get("profile_setup_url") or portal.get("portal_url")
+    resume_path = None
+    inputs_dir = ROOT / "inputs"
+    if inputs_dir.exists():
+        pdfs = sorted(inputs_dir.glob("*.pdf"))
+        if pdfs:
+            resume_path = pdfs[0]
+
+    try:
+        profile = load_verified_profile(config.database_url)
+        filler = AssistedFiller(load_assisted_settings(config.database_url))
+        res = filler.open_and_fill_url(
+            setup_url,
+            profile,
+            tailored_resume_path=resume_path,
+            database_url=config.database_url,
+        )
+        msg = res.error or res.blocker_reason or f"Opened {portal.get('display_name')} in Assisted Chrome and pre-filled {len(res.filled_fields)} field(s). Log in if prompted and click Connect when ready."
+    except Exception as exc:
+        msg = f"Marked {portal.get('display_name')} as setup_opened; browser launch note: {exc}"
+    return RedirectResponse(f"/profile?portal_cat={portal_cat}&setup_msg={quote_plus(msg)}#job-site-profiles", status_code=303)
+
+
+@app.post("/portal-profiles/{site_key}/connect")
+def connect_portal_profile_route(
+    site_key: str,
+    state: str = Form("connected"),
+    portal_cat: str = Form("all"),
+):
+    from .db import make_engine
+    from . import portal_registry
+
+    engine = make_engine(config.database_url)
+    try:
+        portal_registry.connect_portal_profile(site_key, engine=engine, state=state)
+    except portal_registry.PortalRegistryError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    finally:
+        engine.dispose()
+    return RedirectResponse(f"/profile?portal_cat={portal_cat}#job-site-profiles", status_code=303)
+
+
+@app.post("/portal-profiles/{site_key}/disconnect")
+def disconnect_portal_profile_route(
+    site_key: str,
+    portal_cat: str = Form("all"),
+):
+    from .db import make_engine
+    from . import portal_registry
+
+    engine = make_engine(config.database_url)
+    try:
+        portal_registry.disconnect_portal_profile(site_key, engine=engine)
+    except portal_registry.PortalRegistryError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    finally:
+        engine.dispose()
+    return RedirectResponse(f"/profile?portal_cat={portal_cat}#job-site-profiles", status_code=303)
+
+
+@app.get("/api/portal-profiles")
+def api_portal_profiles(category: str | None = None, connection_state: str | None = None):
+    from .db import make_engine
+    from . import portal_registry
+
+    engine = make_engine(config.database_url)
+    try:
+        if not portal_registry.list_portal_profiles(engine=engine):
+            portal_registry.seed_portal_profiles(engine=engine)
+        rows = portal_registry.list_portal_profiles(
+            engine=engine,
+            category=category,
+            connection_state=connection_state,
+        )
+        return JSONResponse({"portals": rows, "count": len(rows)})
+    except portal_registry.PortalRegistryError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    finally:
+        engine.dispose()
 
 
 @app.post("/profile/{field_id}/update")

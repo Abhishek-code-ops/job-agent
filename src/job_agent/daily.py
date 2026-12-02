@@ -14,9 +14,33 @@ from .cli import initialize
 from .config import ROOT
 from .db import metadata
 from .sources import fetch_aggregator, inspect_website, save_aggregator_run
-from . import custom_cv, tier2, tier5
+from . import custom_cv, domain_filter, tier2, tier5
 
-SUPPORTED_AGGREGATORS = {"jobicy": "Jobicy", "arbeitnow": "Arbeitnow", "hackernews who is hiring": "HackerNews", "adzuna": "Adzuna", "jooble": "Jooble", "the muse": "TheMuse"}
+SUPPORTED_AGGREGATORS = {
+    "jobicy": "Jobicy",
+    "arbeitnow": "Arbeitnow",
+    "hacker news who is hiring": "Hacker News Who is hiring",
+    "hackernews": "Hacker News Who is hiring",
+    "adzuna": "Adzuna",
+    "jooble": "Jooble",
+    "the muse": "TheMuse",
+    "remote ok": "RemoteOK",
+    "remoteok": "RemoteOK",
+    "remoteok.com": "RemoteOK",
+    "we work remotely": "WeWorkRemotely",
+    "weworkremotely": "WeWorkRemotely",
+    "weworkremotely.com": "WeWorkRemotely",
+    "remotive": "Remotive",
+    "remotive.com": "Remotive",
+    "himalayas": "Himalayas",
+    "himalayas.app": "Himalayas",
+    "python.org jobs": "Python.org Jobs",
+    "python.org": "Python.org Jobs",
+    "hasjob": "Hasjob",
+    "hasjob.co": "Hasjob",
+    "working nomads": "Working Nomads",
+    "workingnomads": "Working Nomads",
+}
 
 
 class DailyRun:
@@ -95,7 +119,9 @@ class DailyRun:
                 aggregator = SUPPORTED_AGGREGATORS.get(name.lower())
                 if aggregator:
                     api_key = os.getenv("ADZUNA_API_KEY", "") if aggregator == "Adzuna" else os.getenv("JOOBLE_API_KEY", "")
-                    jobs = fetch_aggregator(aggregator, country="in", category="software engineer", app_id=os.getenv("ADZUNA_APP_ID", ""), api_key=api_key)
+                    agg_country = "in" if aggregator in {"Adzuna", "Jooble"} else ""
+                    agg_category = "machine learning python" if aggregator in {"Adzuna", "Jooble"} else ""
+                    jobs = fetch_aggregator(aggregator, country=agg_country, category=agg_category, app_id=os.getenv("ADZUNA_APP_ID", ""), api_key=api_key)
                     result = save_aggregator_run(engine, aggregator, jobs)
                 elif row["method"] == "email alert" and name.lower() == "gmail job alerts":
                     from .sources import fetch_gmail_alerts, gmail_oauth_credentials, save_gmail_alerts
@@ -115,6 +141,7 @@ class DailyRun:
                         "enabled": inspection["enabled"],
                         "errors": errors,
                     }
+                result.setdefault("status", "ok")
                 outcomes.append({"source": name, **result})
                 if result.get("status") == "failed":
                     self._audit(engine, "source_fetch_failed", "source", row["id"], "failed", {"error_count": len(result.get("errors", []))})
@@ -135,15 +162,28 @@ class DailyRun:
         jobs = metadata.tables["jobs"]
         facts = custom_cv.allowed_facts(engine)
         with engine.connect() as conn:
-            rows = conn.execute(select(jobs.c.id, jobs.c.title, jobs.c.description)
+            domain_profile = domain_filter.load_domain_profile(conn)
+            enforce_domain = bool(domain_profile.location and domain_profile.enabled_role_families and domain_profile.verified_skills)
+            rows = conn.execute(select(jobs.c.id, jobs.c.title, jobs.c.description, jobs.c.location_json)
                                 .where(jobs.c.status == "open").order_by(jobs.c.id)).mappings().all()
         scored = []
         for row in rows:
             if not self.workflow_enabled("scoring", engine):
                 break
             score, gaps = custom_cv.match_score_and_gaps(f"{row['title']}\n{row['description'] or ''}", facts)
+            basis = "confirmed_fact_skill_overlap"
+            if enforce_domain:
+                assessment = domain_filter.assess_job_domain(
+                    title=row["title"],
+                    description=row["description"] or "",
+                    location=row["location_json"],
+                    domain_profile=domain_profile,
+                )
+                score = max(score, assessment.score) if assessment.in_domain else 0
+                gaps = assessment.missing_skills or gaps
+                basis = "domain_filter_and_confirmed_facts"
             scored.append({"job_id": int(row["id"]), "score": score, "gap_count": len(gaps)})
-            self._audit(engine, "job_scored", "job", row["id"], "success", {"score": score, "gap_count": len(gaps), "basis": "confirmed_fact_skill_overlap"})
+            self._audit(engine, "job_scored", "job", row["id"], "success", {"score": score, "gap_count": len(gaps), "basis": basis})
         self.last_scores = scored
         self._audit(engine, "jobs_scored", "job", None, "success", {"job_count": len(scored)})
         return {"scored": len(scored), "jobs": scored}
@@ -206,8 +246,7 @@ class DailyRun:
         with engine.connect() as conn:
             return conn.execute(select(jobs.c.id).where(jobs.c.status == "open")).all().__len__()
 
-    @staticmethod
-    def draft_cold_emails():
+    def draft_cold_emails(self):
         engine = initialize()
         jobs, contacts, companies = (metadata.tables[name] for name in ("jobs", "contacts", "companies"))
         with engine.connect() as conn:
@@ -254,8 +293,12 @@ class DailyRun:
         self.stage("draft cold emails", lambda: controlled("email_drafts", self.draft_cold_emails, external=True))
         self.stage("draft LinkedIn messages", lambda: controlled("linkedin_drafts", self.draft_linkedin_messages))
         def inbox():
-            result = email_agent.sync_inbox(initialize(), gmail=email_agent.GmailAPI(), continue_check=lambda: self.workflow_enabled("inbox_processing", engine))
-            return result
+            try:
+                return email_agent.sync_inbox(initialize(), gmail=email_agent.GmailAPI(), continue_check=lambda: self.workflow_enabled("inbox_processing", engine))
+            except RuntimeError as exc:
+                if "Gmail OAuth is not authorized" in str(exc):
+                    return {"status": "skipped", "reason": str(exc)}
+                raise
         self.stage("process inbox", lambda: controlled("inbox_processing", inbox, external=True))
         self.stage("draft follow-ups", lambda: controlled("followups", lambda: email_agent.create_due_followup_drafts(initialize(), gmail=email_agent.GmailAPI(), continue_check=lambda: self.workflow_enabled("followups", engine)), external=True))
         self.stage("write email report", lambda: email_agent.daily_email_report(initialize()))
