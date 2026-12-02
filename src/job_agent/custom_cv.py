@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import html
 import hashlib
+import copy
 import json
 import re
 import zipfile
@@ -449,7 +450,11 @@ def generate_job_cv(job_id: int, threshold=65, engine=None, llm=None) -> dict:
         ids.insert(0, int(name_fact["id"]))
     content = _content_from_ids(name_fact, base_facts, ids, fam_name, gaps)
     try:
-        content = _rewrite_job_content(content, text, client)
+        rewritten = _rewrite_job_content(copy.deepcopy(content), text, client)
+        if verify_cv_content(rewritten, facts)["passed"]:
+            content = rewritten
+        else:
+            audit_event(engine, "cv_rewrite_reverted_to_verbatim", "job", job_id, "reverted", {"reason": "non_verbatim_llm_tokens"})
     except Exception as exc:
         audit_event(engine, "cv_job_generation_failed", "job", job_id, "failed", {"error_type": type(exc).__name__})
         raise
