@@ -1,5 +1,39 @@
 # Handoff
 
+## Daily Pipeline and Environment Repair (2026-12-02)
+
+- Repaired the reported dashboard-test collection blocker by declaring `httpx2` in the test extra and adding a 60-second `pytest-timeout` default. Added `tzdata` for Windows timezone database support. The current `.venv` has not installed these added packages yet, so the dashboard test remains uncollectable in this environment.
+- Added an explicit Python 3.11/3.12 runtime guard and actionable error in `run.py`.
+- Wired the daily runner to score newly fetched jobs, generate and verify eligible per-job CVs, create reviewed application drafts with fact-checked cover-letter documents, and create local LinkedIn message drafts. Auto-submit remains disabled. Dry-run permits read-only public source fetches but suppresses Gmail access/drafts and all sends/submissions.
+- Added per-item pause checks and database audit entries for daily stages, job scoring/CV/application preparation, LinkedIn drafts, email drafts/sends/bounces/replies, ATS form fills/submission events, and pause/stop controls. Outbound HTTP/navigation calls have finite timeouts.
+- No schema change or migration was made.
+
+### Current verification
+
+- `python -m compileall -q run.py src tests`: passed (exit 0).
+- `python run.py --help`: passed (exit 0).
+- Pipeline-focused tests: **42 passed, 3 deselected in 4.62s**. Deselected tests: dashboard list/fact-bank test (requires the missing `httpx2` package); calendar timezone conflict and quiet-hours tests (require the missing `tzdata` package). The packages are now declared, but could not be installed in this restricted environment.
+- Full `python -m pytest -q --timeout=60`: **collection error, 0 tests executed**. `tests/test_phase6_dashboard.py` raises `RuntimeError: The starlette.testclient module requires the httpx2 package to be installed.` This is not a passing full suite.
+- A real public-job dry run was **not run**: outbound DNS/network access to the public source host failed in this environment, and Ollama at `127.0.0.1:11434` was unavailable. Do not infer end-to-end behavior from unit tests. The local DB currently contains 1 enabled source, 0 open jobs, 0 confirmed CV facts, 0 approved base CVs, and 0 application drafts; a fact-grounded application queue requires confirmed facts and an approved base CV.
+- Source retrieval, Ollama workflows, dashboard startup, and Windows Task Scheduler execution remain unverified here. No email was sent and no application was submitted.
+
+### User-side verification commands
+
+Run in PowerShell from the repository (the path must be quoted because it contains spaces):
+
+```powershell
+Set-Location -LiteralPath "C:\Users\Abhishek Sharma\OneDrive\Desktop\Job Agent github\job-agent"
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip show httpx2 tzdata pytest-timeout
+.\.venv\Scripts\python.exe -m pytest -q --timeout=60
+ollama list
+Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/tags" -TimeoutSec 5 | ConvertTo-Json -Depth 4
+.\.venv\Scripts\python.exe run.py sources
+.\.venv\Scripts\python.exe run.py daily --dry-run
+```
+
+If `pip install` or the live dry-run fails, paste the complete command output before treating the suite or real-data pipeline as verified.
+
 ## Repository Privacy Baseline (2026-12-02)
 
 - The personal resume was removed from the current Git index with `git rm --cached`; the local PDF remains in `inputs/` and is ignored.

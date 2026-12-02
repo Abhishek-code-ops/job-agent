@@ -2,7 +2,7 @@
 
 This project serves its backend and dashboard from one local FastAPI process on `127.0.0.1:8766`. It stores data in `data/`; keep `.env` local and never commit OAuth tokens or profile data.
 
-**Clone prerequisite:** the audit found that `src/`, `tests/`, migrations, and most project files are currently untracked in Git. A fresh clone of the configured remote will not contain this working implementation until those files are reviewed, committed, and pushed. This guide is therefore ready for a published checkout, but a remote fresh-clone run is currently blocked.
+The repository baseline is committed and pushed. Changes made after that baseline in this repair task are local until separately pushed; use this checkout when validating the repair.
 
 ## Fresh checkout and prerequisites
 
@@ -45,6 +45,7 @@ Keep `LLM_BASE_URL=http://127.0.0.1:11434/v1`. Leave Gmail and aggregator creden
 .\.venv\Scripts\python.exe -m alembic upgrade head
 .\.venv\Scripts\python.exe run.py --help
 .\.venv\Scripts\python.exe run.py ollama-models
+.\.venv\Scripts\python.exe -m pytest -q --timeout=60
 ```
 
 If you want to import a resume, place it in the ignored `inputs/` directory and run `run.py import-resume`; review and confirm extracted facts yourself. This step is optional.
@@ -55,15 +56,15 @@ If you want to import a resume, place it in the ignored `inputs/` directory and 
 .\.venv\Scripts\python.exe run.py daily --dry-run
 ```
 
-Dry-run suppresses public source requests and Gmail reads/draft creation. It can still migrate the configured local database and writes a run log and summary under `data/`. Scoring, tailoring, application preparation, and LinkedIn drafting currently report as skipped because those daily workflows are not implemented. No application is submitted and the runner has no email-send step.
+Dry-run performs read-only GET requests to enabled public sources and stores returned listings locally. It skips Gmail access and Gmail draft creation; local scoring, local Ollama CV/cover-letter drafting, application preparation, and local LinkedIn message drafts can run and create approval-pending local records. It never sends email or submits an application. It writes a run log and summary under `data/`.
 
 ## Start the backend and dashboard
 
 ```powershell
-.\start.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start.ps1
 ```
 
-This launches the local API/dashboard process and opens `http://127.0.0.1:8766/`. The UI pages include `/`, `/jobs`, `/sources`, `/companies`, `/applications`, `/approvals`, `/manual`, `/profile`, `/cvs`, `/inbox`, `/networking`, `/followups`, `/freelance`, `/career`, `/interviews`, `/offers`, `/analytics`, `/calendar`, `/notifications`, and `/settings`. Health is at `/healthz`.
+This launches the local API/dashboard process and opens `http://127.0.0.1:8766/`. The one-shot `Bypass` applies only to that PowerShell process. The UI pages include `/`, `/jobs`, `/sources`, `/companies`, `/applications`, `/approvals`, `/manual`, `/profile`, `/cvs`, `/inbox`, `/networking`, `/followups`, `/freelance`, `/career`, `/interviews`, `/offers`, `/analytics`, `/calendar`, `/notifications`, and `/settings`. Health is at `/healthz`.
 
 ## Normal run
 
@@ -73,14 +74,14 @@ Only run this after reviewing/enabling the sources you intend to fetch and confi
 .\.venv\Scripts\python.exe run.py daily
 ```
 
-This may fetch enabled public sources and access Gmail if configured. It does not send email or submit applications. Gmail drafts require individual approval in the email dashboard. The daily workflow remains incomplete until the skipped steps above are implemented.
+This fetches enabled public sources, scores stored open jobs, and may use local Ollama for tailored CV and cover-letter drafts. It may access Gmail if configured. It does not send email or submit applications. CVs and applications remain pending review; Gmail drafts require individual approval in the email dashboard.
 
 ## Optional Windows Task Scheduler
 
 The task runs as your interactive user while logged in and does not wake a sleeping laptop. Review the script and choose a time before registering it:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\register_daily_task.ps1 -Time 08:00
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\register_daily_task.ps1 -Time 08:00
 ```
 
 Remove the task with:
@@ -94,7 +95,7 @@ Unregister-ScheduledTask -TaskName 'Local Job Assistant Daily' -Confirm:$false
 Stop the dashboard started by `start.ps1`:
 
 ```powershell
-.\stop.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\stop.ps1
 ```
 
 If you started `run.py dashboard` in a foreground terminal, press `Ctrl+C` in that terminal instead.
