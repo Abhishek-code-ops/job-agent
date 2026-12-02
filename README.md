@@ -67,3 +67,12 @@ For a live, read-only dashboard smoke test, run `.venv\Scripts\python.exe script
 - Run `.venv\Scripts\python.exe run.py daily` for the normal run. The runner does not send email; drafts stay pending dashboard approval. No ATS application is auto-submitted unless a future reviewed implementation adds explicit platform and per-application approval gates.
 - Register a daily Windows task at a time you choose with `powershell -ExecutionPolicy Bypass -File scripts/register_daily_task.ps1 -Time 08:00`. Replace `08:00` with local 24-hour time. The task requires your user session and will not wake the laptop. Remove it with `Unregister-ScheduledTask -TaskName 'Local Job Assistant Daily' -Confirm:$false`.
 - Scoring, tailoring, LinkedIn message drafting and automated application preparation are not available as callable workflows in this checkout; the run summary marks these steps skipped. Install project dependencies in `.venv` before Gmail inbox processing.
+
+
+## Assisted Fill (local Chrome CDP)
+
+- Launch a dedicated Chrome profile bound to loopback port `9333` (avoiding `9222` collisions with local vendor widgets):
+  ```powershell
+  .\scripts\launch_assisted_chrome.bat
+  ```
+- Log in to the job site manually in that Chrome window, open the application form tab, then open `http://127.0.0.1:8766/applications?tab=assisted` and click **Fill this form**. Assisted Fill never stores cookies/passwords and always stops before Submit.

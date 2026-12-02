@@ -99,3 +99,13 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\stop.ps1
 ```
 
 If you started `run.py dashboard` in a foreground terminal, press `Ctrl+C` in that terminal instead.
+
+
+## Assisted Fill (local Chrome CDP)
+
+1. Start Chrome with a dedicated profile directory and remote debugging bound to `127.0.0.1:9333`:
+   ```powershell
+   .\scripts\launch_assisted_chrome.bat
+   ```
+2. Log in manually in that Chrome window and open the job application page.
+3. In the dashboard (`http://127.0.0.1:8766/applications?tab=assisted`), click **Fill this form**. The filler types verified fields, highlights unanswered fields, and stops before Submit. It never reads or stores cookies.
