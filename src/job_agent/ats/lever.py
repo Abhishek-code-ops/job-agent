@@ -40,13 +40,7 @@ class LeverFiller(PlatformFiller):
             "phone",
             result,
         )
-        self.fill_if_present(
-            page,
-            ["input[name='location']", "input[placeholder*='Location' i]"],
-            profile.location,
-            "location",
-            result,
-        )
+        self._fill_location_autocomplete(page, profile.location, result)
         self.upload_resume_if_present(
             page,
             ["input[name='resume']", "input[type='file']"],
@@ -79,3 +73,28 @@ class LeverFiller(PlatformFiller):
             ".application-question .application-label, form label",
             result,
         )
+
+    def _fill_location_autocomplete(self, page: Any, location: str, result: FillResult) -> bool:
+        if not location:
+            return False
+        for sel in ("#location-input", "input.location-input", "input[name='location']", "input[placeholder*='Location' i]"):
+            loc = page.locator(sel).first
+            try:
+                if loc.count() == 0 or not loc.is_visible():
+                    continue
+                loc.click()
+                loc.fill("")
+                loc.type(location, delay=40)
+                opt = page.locator(".dropdown-results .dropdown-location, #location-0").first
+                opt.wait_for(state="visible", timeout=3500)
+                selected_text = opt.inner_text().strip()
+                opt.click()
+                page.wait_for_timeout(300)
+                val = loc.input_value().strip()
+                valid = bool(loc.evaluate("el => el.checkValidity()"))
+                if val and valid:
+                    result.filled_fields["location"] = val or selected_text
+                    return True
+            except Exception:
+                continue
+        return False
