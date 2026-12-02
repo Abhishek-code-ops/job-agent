@@ -525,3 +525,25 @@ Phases 1–6 are complete per the user's current project status. Codex owns the 
 | Lever Filler (Job 2: `palantir/ac978161-6f46-4f6b-ad9e-a258e642751c`) | Yes (live Playwright Chromium) | Passed | `data/screenshots/lever_20261202T053739Z.png` | Filled `full_name`, `email`, `phone`, `location` (backing input), `resume`, `linkedin_url`, `github_url`; `NEEDS_ANSWER=50`; stopped before Submit (`ready_for_review`) |
 | Assisted Fill (Dedicated Chrome CDP `127.0.0.1:9333`) | Yes (live `chrome.exe` + `ChromeProfileTest`) | Passed | `data/screenshots/assisted_company_20261202T054037Z.png` | Filled `full_name`, `email`, `phone`, `linkedin_url`, `github_url`, `resume`; highlighted 9 empty fields; stopped before Submit (`ready_for_review`); 0 cookies/tokens read or stored |
 | ATS & Dashboard Unit Tests (post-patch) | Yes (`pytest`) | Passed | `12 passed in 2.11s` | `test_phase5_ats.py`, `test_phase5b_assisted.py`, `test_tier1_dashboard.py`..`test_tier6_dashboard.py` |
+
+
+## Post-Fix Verification & Repo Hygiene Audit (Antigravity, 2026-12-02)
+
+### Repo & Hygiene Confirmation
+- Confirmed working directory is `C:\Users\Abhishek Sharma\OneDrive\Desktop\Job Agent github\job-agent` (same checkout as Codex; includes Codex commits `e851add`, `0701a9c`, `6aef830` and `RUN.md` in repo root).
+- Confirmed `.gitignore` excludes `data/`, `screenshots/`, `**/screenshots/`, `ChromeProfile*/`, `**/ChromeProfile*/`, `**/*ChromeProfile*/`, `inputs/`, `scripts/test_assisted_cdp_live.py`, and `scripts/test_live_ats_fillers.py`.
+- Small commits created on `main`:
+  - `c2ecea6` Fix Lever location autocomplete dropdown selection
+  - `89fd651` Add post-submit challenge and error check without auto-retry
+  - `4003590` Document Assisted Fill CDP port 9333 in README and RUN.md
+
+### Updated Results Table
+
+| Page or Feature | Tested | Result | Evidence | Notes |
+|---|---|---|---|---|
+| Lever Location Autocomplete (2 live Palantir pages) | Yes (live Playwright Chromium) | Passed | `data/screenshots/lever_20261202T073340Z.png`, `lever_20261202T073349Z.png` | Typed `Faridabad, Haryana, India`, selected first dropdown option (`Faridabad, Haryana, IND`), confirmed `checkValidity()`; stopped before Submit (`ready_for_review`) |
+| Greenhouse Live Forms (2 live Anthropic pages) | Yes (live Playwright Chromium) | Passed | `data/screenshots/greenhouse_20261202T073333Z.png`, `greenhouse_20261202T073337Z.png` | Filled `first_name`, `last_name`, `email`, `phone`, `resume`, `linkedin_url`; stopped before Submit (`ready_for_review`) |
+| Post-Submit Challenge / Error Check (Mock only) | Yes (`pytest`, mock `_FakePage`) | Passed | `tests/test_phase5_ats.py::test_post_submit_challenge_or_error_marks_manual_action_required` | Marks `"manual action required"` on post-submit CAPTCHA or error message and never retries automatically |
+| Assisted Fill (Dedicated Chrome CDP `127.0.0.1:9333`) | Yes (live `chrome.exe` + `ChromeProfileTest`) | Passed | `data/screenshots/assisted_company_20261202T073437Z.png` | Filled `full_name`, `email`, `phone`, `linkedin_url`, `github_url`, `resume`; highlighted 9 empty fields; stopped before Submit; 0 cookies/tokens read or stored |
+| Full Dashboard Live Audit (all 19 routes + tabs + forms) | Yes (live Chromium + `uvicorn` `127.0.0.1:8766`) | Passed | `scripts/live_audit_all_pages.py` | All 19 routes HTTP 200, all tabs active, `/jobs` filter + `/settings` cost compare + `/career` error state verified, 0 console/JS errors |
+| Unit Tests (ATS + Assisted + Tier 1–6 Dashboard) | Yes (`pytest`) | Passed | `14 passed in 1.93s` | `test_phase5_ats.py`, `test_phase5b_assisted.py`, `test_tier1_dashboard.py`..`test_tier6_dashboard.py` |
