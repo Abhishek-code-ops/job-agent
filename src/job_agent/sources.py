@@ -13,6 +13,7 @@ import urllib.parse
 import urllib.request
 import urllib.robotparser
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -557,6 +558,18 @@ def _store_gmail_token(token_json: str):
 def fetch_aggregator(name: str, *, country: str = "", category: str = "", app_id: str = "", api_key: str = "") -> list[dict]:
     """Read-only free APIs. Paid endpoints are deliberately not implemented."""
     key = name.strip().lower()
+    if key in {"remote ok", "remoteok"}:
+        from .source_adapters import remoteok
+        return remoteok.fetch(country=country, category=category, app_id=app_id, api_key=api_key)
+    if key in {"we work remotely", "weworkremotely", "wwr"}:
+        from .source_adapters import weworkremotely
+        return weworkremotely.fetch(country=country, category=category, app_id=app_id, api_key=api_key)
+    if key == "remotive":
+        from .source_adapters import remotive
+        return remotive.fetch(country=country, category=category, app_id=app_id, api_key=api_key)
+    if key == "himalayas":
+        from .source_adapters import himalayas
+        return himalayas.fetch(country=country, category=category, app_id=app_id, api_key=api_key)
     if key == "jobicy":
         params = {"count": "50"}
         if country:
@@ -610,19 +623,59 @@ def fetch_aggregator(name: str, *, country: str = "", category: str = "", app_id
             items = json.loads(response.read()).get("jobs", [])
         return [{"title": j.get("title"), "company": j.get("company"), "url": j.get("link"), "location": j.get("location"), "description": j.get("snippet"), "source": "https://in.jooble.org/"} for j in items if j.get("title") and j.get("link")]
     if key == "themuse":
-        raise ValueError("The Muse API needs registered application credentials and forbids scraping; not enabled without them")
+        raise ValueError("The Muse public jobs API closed in November 2026 (HTTP 404); no official feed remains, so the source is unsupported and disabled")
     raise ValueError("Unknown or unsupported aggregator; paid sources are not enabled")
 
 
+def _source_name_key(name: str) -> str:
+    return "".join(ch for ch in name.casefold() if ch.isalnum())
+
+
+def _posted_at(value):
+    """Parse a source-supplied post date without inventing a missing one."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            return datetime.fromtimestamp(value, tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        pass
+    try:
+        return parsedate_to_datetime(text)
+    except (TypeError, ValueError):
+        return None
+
+
+def _location_json(value):
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str) and value.strip():
+        return {"display": value.strip()}
+    return None
+
+
+def _int_salary(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return int(value)
+
+
 def save_aggregator_run(engine, name: str, jobs: list[dict]):
-    source = next((x for x in KNOWN_PUBLIC_SOURCES if x["name"].lower() == name.lower()), None)
+    source = next((x for x in KNOWN_PUBLIC_SOURCES if _source_name_key(x["name"]) == _source_name_key(name)), None)
     if not source:
         raise ValueError("Unknown aggregator")
     now = datetime.now(timezone.utc)
     table, job_table = metadata.tables["sources"], metadata.tables["jobs"]
     with engine.begin() as conn:
         row = conn.execute(select(table.c.id).where(table.c.name == source["name"])).first()
-        source_id = row[0] if row else conn.execute(insert(table).values(**source, enabled=False)).inserted_primary_key[0]
+        source_id = row[0] if row else conn.execute(insert(table).values(**{**source, "enabled": False})).inserted_primary_key[0]
         existing = conn.execute(select(job_table.c.external_id).where(job_table.c.source_id == source_id)).scalars().all()
         seen = set(existing)
         dupes = 0
@@ -636,7 +689,22 @@ def save_aggregator_run(engine, name: str, jobs: list[dict]):
                 dupes += 1
                 continue
             seen.add(external_id)
-            conn.execute(insert(job_table).values(source_id=source_id, external_id=external_id, title=title, canonical_url=url, description=job.get("description"), status="open", content_hash=hashlib.sha256((job.get("description") or "").encode()).hexdigest()))
+            conn.execute(insert(job_table).values(
+                source_id=source_id,
+                external_id=external_id,
+                title=title,
+                canonical_url=url,
+                description=job.get("description"),
+                status="open",
+                content_hash=hashlib.sha256((job.get("description") or "").encode()).hexdigest(),
+                posted_at=_posted_at(job.get("date_posted")),
+                location_json=_location_json(job.get("location")),
+                employment_type=job.get("employment_type"),
+                salary_min=_int_salary(job.get("salary_min")),
+                salary_max=_int_salary(job.get("salary_max")),
+                salary_currency=job.get("salary_currency"),
+                salary_period=job.get("salary_period"),
+            ))
         conn.execute(update(table).where(table.c.id == source_id).values(last_checked_at=now, last_successful_search=now, jobs_found=len(jobs), duplicates=dupes, last_error=None,
             health="healthy", enabled=bool(jobs), discovery_status="active" if jobs else "discovery only", evidence_json={"last_test_extraction": len(jobs), "checked_at": now.isoformat()}))
     return {"source": source["name"], "jobs_found": len(jobs), "duplicates": dupes, "enabled": bool(jobs)}
@@ -675,7 +743,11 @@ KNOWN_PUBLIC_SOURCES = [
     {"name": "Jooble", "base_url": "https://in.jooble.org/api/about", "kind": "api", "method": "API", "country_coverage_json": ["India endpoint/key is country-specific"], "job_categories_json": ["general jobs"], "login_needed": True, "apply_support": "manual", "health": "untested", "enabled": False, "discovery_status": "free API key registration required", "terms_url": "https://jooblehelpcenter.freshdesk.com/en/support/solutions/articles/60001448238-rest-api-documentation"},
     {"name": "Arbeitnow", "base_url": "https://www.arbeitnow.com/api/job-board-api", "kind": "api", "method": "API", "country_coverage_json": ["Europe", "United Kingdom endpoint; India coverage unclear"], "job_categories_json": ["general", "remote", "visa sponsorship filter"], "login_needed": False, "apply_support": "manual", "health": "untested", "enabled": False, "discovery_status": "free public API; test extraction pending", "terms_url": "https://www.arbeitnow.com/terms"},
     {"name": "Jobicy", "base_url": "https://jobicy.com/api/jobs", "kind": "api", "method": "API", "country_coverage_json": ["remote international; per-job country eligibility varies"], "job_categories_json": ["remote jobs"], "login_needed": False, "apply_support": "manual", "health": "untested", "enabled": False, "discovery_status": "free public API; test extraction pending", "terms_url": "https://jobicy.com/jobs-rss-feed"},
-    {"name": "The Muse", "base_url": "https://www.themuse.com/developers/api/v2", "kind": "api", "method": "API", "country_coverage_json": ["predominantly United States; India coverage unverified"], "job_categories_json": ["general jobs", "companies", "career content"], "login_needed": True, "apply_support": "manual", "health": "untested", "enabled": False, "discovery_status": "app registration required; scraping prohibited", "terms_url": "https://www.themuse.com/developers/api/v2/terms"},
+    {"name": "Remote OK", "base_url": "https://remoteok.com/api", "kind": "api", "method": "API", "country_coverage_json": ["global remote feed; per-job location restrictions"], "job_categories_json": ["remote jobs", "engineering", "design", "marketing", "support", "sales"], "login_needed": False, "apply_support": "manual", "health": "healthy", "enabled": True, "discovery_status": "free public JSON feed; live test passed 2026-12-02 (100 jobs)", "terms_url": "https://remoteok.com/legal"},
+    {"name": "We Work Remotely", "base_url": "https://weworkremotely.com/remote-jobs.rss", "kind": "feed", "method": "RSS", "country_coverage_json": ["global remote feed; per-job region restrictions"], "job_categories_json": ["remote jobs", "programming", "design", "marketing", "customer support", "sales"], "login_needed": False, "apply_support": "manual", "health": "healthy", "enabled": True, "discovery_status": "free public RSS feed; live test passed 2026-12-02 (100 jobs)", "terms_url": "https://weworkremotely.com/remote-job-rss-feed"},
+    {"name": "Remotive", "base_url": "https://remotive.com/api/remote-jobs", "kind": "api", "method": "API", "country_coverage_json": ["global remote feed; per-job candidate_required_location"], "job_categories_json": ["remote jobs", "software development", "design", "marketing", "customer support"], "login_needed": False, "apply_support": "manual", "health": "healthy", "enabled": True, "discovery_status": "free public JSON API; live test passed 2026-12-02 (16 jobs)", "terms_url": "https://remotive.com/api-documentation"},
+    {"name": "Himalayas", "base_url": "https://himalayas.app/jobs/api", "kind": "api", "method": "API", "country_coverage_json": ["global remote feed; country filter on the search endpoint"], "job_categories_json": ["remote jobs", "engineering", "data", "design", "marketing", "support"], "login_needed": False, "apply_support": "manual", "health": "healthy", "enabled": True, "discovery_status": "free public JSON API, optional free key; live test passed 2026-12-02 (20 jobs)", "terms_url": "https://himalayas.app/terms#api"},
+    {"name": "The Muse", "base_url": "https://www.themuse.com/developers/api/v2", "kind": "api", "method": "API", "country_coverage_json": ["predominantly United States; India coverage unverified"], "job_categories_json": ["general jobs", "companies", "career content"], "login_needed": True, "apply_support": "manual", "health": "unsupported", "enabled": False, "discovery_status": "unsupported: public jobs API closed November 2026 (HTTP 404)", "terms_url": "https://www.themuse.com/developers/api/v2/terms"},
     {"name": "Hacker News Who is hiring", "base_url": "https://news.ycombinator.com/", "kind": "api", "method": "API", "country_coverage_json": ["global posts; no guaranteed India coverage"], "job_categories_json": ["community postings"], "login_needed": False, "apply_support": "manual", "health": "untested", "enabled": False, "discovery_status": "public HN and Algolia APIs; test extraction pending", "terms_url": "https://news.ycombinator.com/"},
     {"name": "Gmail job alerts", "base_url": "https://gmail.googleapis.com/gmail/v1/users/me/messages", "kind": "email_alert", "method": "email alert", "country_coverage_json": ["depends on user's subscriptions"], "job_categories_json": ["subscribed job alerts"], "login_needed": True, "apply_support": "none", "health": "untested", "enabled": False, "discovery_status": "OAuth access token required; no inbox read yet", "terms_url": "https://developers.google.com/gmail/api/auth/scopes"},
 ]

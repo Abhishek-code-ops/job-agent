@@ -228,7 +228,12 @@ def approve_discovered(args):
 
 
 def fetch_source(args):
-    key = os.getenv("ADZUNA_API_KEY", "") if args.name == "Adzuna" else os.getenv("JOOBLE_API_KEY", "")
+    keys = {
+        "Adzuna": os.getenv("ADZUNA_API_KEY", ""),
+        "Jooble": os.getenv("JOOBLE_API_KEY", ""),
+        "Himalayas": os.getenv("HIMALAYAS_API_KEY", ""),
+    }
+    key = keys.get(args.name, "")
     jobs = fetch_aggregator(args.name, country=args.country, category=args.category, app_id=os.getenv("ADZUNA_APP_ID", ""), api_key=key)
     result = save_aggregator_run(initialize(), args.name, jobs)
     print(json.dumps({**result, "sample_titles": [j.get("title") for j in jobs[:5]]}, indent=2, ensure_ascii=False))
@@ -576,7 +581,7 @@ def main():
     p = commands.add_parser("sources", help="Print or export the local source registry"); p.add_argument("--markdown", action="store_true", help="Refresh SOURCE_REGISTRY.md"); p.set_defaults(func=source_registry)
     commands.add_parser("newly-discovered", help="List deduplicated domains and ATS links awaiting review").set_defaults(func=discovered)
     p = commands.add_parser("approve-discovery", help="Approve a discovered source candidate"); p.add_argument("id", type=int); p.set_defaults(func=approve_discovered)
-    p = commands.add_parser("fetch-source", help="Fetch a reviewed public aggregator through its documented API"); p.add_argument("name", choices=["Jobicy", "Arbeitnow", "HackerNews", "Adzuna", "Jooble", "TheMuse"]); p.add_argument("--country", default="in"); p.add_argument("--category", default="software engineer"); p.set_defaults(func=fetch_source)
+    p = commands.add_parser("fetch-source", help="Fetch a reviewed public aggregator through its documented API"); p.add_argument("name", choices=["Jobicy", "Arbeitnow", "HackerNews", "Adzuna", "Jooble", "TheMuse", "RemoteOK", "WeWorkRemotely", "Remotive", "Himalayas"]); p.add_argument("--country", default="in"); p.add_argument("--category", default="software engineer"); p.set_defaults(func=fetch_source)
     p = commands.add_parser("parse-job-alert", help="Parse a saved sample job-alert email body"); p.add_argument("file"); p.add_argument("--subject", default=""); p.add_argument("--source"); p.set_defaults(func=parse_alert)
     p = commands.add_parser("gmail-alerts", help="Read matching job-alert links via Gmail API with a user-supplied OAuth access token"); p.add_argument("--query", default='newer_than:7d (job OR jobs OR career OR hiring)'); p.set_defaults(func=gmail_alerts)
     commands.add_parser("gmail-auth", help="Complete local installed-app OAuth for Gmail readonly plus compose scopes").set_defaults(func=gmail_auth)
