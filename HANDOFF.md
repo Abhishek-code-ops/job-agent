@@ -549,3 +549,36 @@ Phases 1–6 are complete per the user's current project status. Codex owns the 
 | Assisted Fill (Dedicated Chrome CDP `127.0.0.1:9333`) | Yes (live `chrome.exe` + `ChromeProfileTest`) | Passed | `data/screenshots/assisted_company_20261202T073437Z.png` | Filled `full_name`, `email`, `phone`, `linkedin_url`, `github_url`, `resume`; highlighted 9 empty fields; stopped before Submit; 0 cookies/tokens read or stored |
 | Full Dashboard Live Audit (all 19 routes + tabs + forms) | Yes (live Chromium + `uvicorn` `127.0.0.1:8766`) | Passed | `scripts/live_audit_all_pages.py` | All 19 routes HTTP 200, all tabs active, `/jobs` filter + `/settings` cost compare + `/career` error state verified, 0 console/JS errors |
 | Unit Tests (ATS + Assisted + Tier 1–6 Dashboard) | Yes (`pytest`) | Passed | `14 passed in 1.93s` | `test_phase5_ats.py`, `test_phase5b_assisted.py`, `test_tier1_dashboard.py`..`test_tier6_dashboard.py` |
+
+
+## Phase 7 Gmail Safety Hardening (DeepSeek, 2026-12-02)
+
+### Claimed task and branch
+- Claimed Phase 7 in `TASKS.md` as **DeepSeek: pause/stop + reply/follow-up safety guards**.
+- Branch: `agent/deepseek/phase7-gmail`, created from `main` after commits `0d112f9` and `65afa09`. No commit was made to `main`.
+
+### Changed
+- `src/job_agent/email_agent.py`
+  - `sync_inbox` now checks the pause/stop callback before any inbox backfill or local mutation, rechecks after backfill and before each Gmail message, and returns `status: "paused"` when stopped mid-run.
+  - `enrich_stored_inbox` accepts the same callback and stops before enriching the next stored row.
+  - `create_reply_draft` now refuses opt-out mail, do-not-contact senders, and a missing confirmed name.
+  - `create_due_followup_drafts` now refuses to draft if any due follow-up exists and no confirmed name is stored.
+  - Added `cancel_draft`, which only cancels a `pending approval` draft, best-effort deletes its Gmail draft, and writes an `email_draft_cancelled` audit row.
+- `src/job_agent/email_dashboard.py`: the cancel route now uses `email_agent.cancel_draft` instead of an unaudited direct DB update.
+- `tests/test_phase7_email.py`: added isolated in-memory tests for pause-before-backfill, pause-mid-run, reply name/DNC/opt-out guards, audited cancel, and follow-up name guard.
+- `TASKS.md`: claimed Phase 7.
+- No schema change, migration, dependency, real Gmail call, OAuth token, inbox read, email send, or personal data access.
+
+### Verification (run just now)
+- `... pytest tests/test_phase7_email.py -q --timeout=60`: **14 passed in 0.42s** (exit 0).
+- Full suite `... pytest -q --timeout=60`: **95 passed, 1 skipped in 10.83s** (exit 0). The skip is the existing private-resume-fixture test.
+- `python -m compileall -q run.py src tests`: exit 0.
+- `git diff --check`: exit 0 (LF→CRLF warnings only).
+- `python run.py --help` and `python run.py email-sync --help`: exit 0.
+- `import job_agent.email_dashboard`: 4 routes registered, including `/email`, `/email/{draft_id}/approve`, `/email/{draft_id}/cancel`.
+- Not run: real Gmail OAuth/inbox, because no credentials/consent are present and personal data must stay local. No email was sent.
+
+### Left / follow-ups
+- Phase 8's `DailyRun.stage` currently maps only `status: "skipped"` to skipped; a mid-stage `status: "paused"` from inbox processing still displays as completed in the daily summary. The pause itself stops further inbox work. Mapping `paused` belongs in `daily.py`, which another agent was editing.
+- Reply/follow-up guards require a confirmed `full_name`; a profile with no confirmed name will fail closed rather than draft.
+- Real Gmail draft creation, send approval, and inbox classification remain unverified against Google; only isolated fakes were used.
